@@ -91,7 +91,12 @@ impl McpServer {
     ) -> Option<JsonRpcResponse> {
         let id = req.id?;
         if req.jsonrpc != "2.0" {
-            return Some(JsonRpcResponse::err(id, -32600, "invalid jsonrpc version", None));
+            return Some(JsonRpcResponse::err(
+                id,
+                -32600,
+                "invalid jsonrpc version",
+                None,
+            ));
         }
 
         match req.method.as_str() {

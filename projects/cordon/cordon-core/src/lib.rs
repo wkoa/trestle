@@ -204,7 +204,9 @@ impl ConsentAuthority {
         }
         let expected_digest = canonical_json_digest(expected_params);
         if ticket.params_digest != expected_digest {
-            return Err(CordonError::InvalidConsent("parameter digest mismatch".into()));
+            return Err(CordonError::InvalidConsent(
+                "parameter digest mismatch".into(),
+            ));
         }
         if Utc::now() > ticket.expires_at {
             return Err(CordonError::InvalidConsent("ticket expired".into()));
@@ -235,7 +237,9 @@ impl ConsentAuthority {
             .lock()
             .map_err(|_| CordonError::Internal("consent nonce lock poisoned".into()))?;
         if !nonces.insert(ticket.nonce) {
-            return Err(CordonError::InvalidConsent("ticket already consumed".into()));
+            return Err(CordonError::InvalidConsent(
+                "ticket already consumed".into(),
+            ));
         }
         Ok(())
     }
@@ -704,7 +708,10 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(denied, Err(CordonError::InsufficientScopes { .. })));
+        assert!(matches!(
+            denied,
+            Err(CordonError::InsufficientScopes { .. })
+        ));
 
         // L2 without ticket yields a ConsentRequired challenge.
         let params = json!({ "target": "198.51.100.10", "mode": "split" });

@@ -63,7 +63,10 @@ impl HelperCommand {
     /// Validates command fields against length and character-set invariants.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
-            Self::Start { session_id, profile } => {
+            Self::Start {
+                session_id,
+                profile,
+            } => {
                 validate_session_id(session_id)?;
                 validate_profile_name(profile)?;
                 Ok(())

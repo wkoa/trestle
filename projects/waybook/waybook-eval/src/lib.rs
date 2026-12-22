@@ -179,7 +179,9 @@ pub fn evaluate_golden(trace: &ExecutionTrace, expected: &GoldenExpectation) -> 
         if let Some(tool) = &step.tool {
             if forbidden.contains(tool.as_str()) {
                 let step_id = &step.step_id;
-                failures.push(format!("forbidden tool '{tool}' invoked in step '{step_id}'"));
+                failures.push(format!(
+                    "forbidden tool '{tool}' invoked in step '{step_id}'"
+                ));
             }
         }
     }

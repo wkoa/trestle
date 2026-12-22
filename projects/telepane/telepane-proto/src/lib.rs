@@ -117,18 +117,31 @@ pub enum ControlMessage {
         button: MouseButton,
         state: ButtonState,
     },
-    PointerScroll { delta_x: f32, delta_y: f32 },
+    PointerScroll {
+        delta_x: f32,
+        delta_y: f32,
+    },
     KeyEvent {
         code: u32,
         mode: KeyMode,
         state: KeyState,
         is_modifier: bool,
     },
-    TextSequence { text: String },
-    ClipboardText { text: String },
-    DisplaySwitch { display_id: u32 },
-    SessionClose { reason: String },
-    KeepAlive { timestamp_ms: u64 },
+    TextSequence {
+        text: String,
+    },
+    ClipboardText {
+        text: String,
+    },
+    DisplaySwitch {
+        display_id: u32,
+    },
+    SessionClose {
+        reason: String,
+    },
+    KeepAlive {
+        timestamp_ms: u64,
+    },
 }
 
 /// Errors returned by [`encode_frame`], [`decode_frame`], and [`decode_frame_prefix`].

@@ -295,7 +295,9 @@ impl DataChannelTransport for InMemoryLoopbackChannel {
 mod tests {
     use super::*;
     use telepane_proto::{ButtonState, ConsentMode, ControlMessage, DisplayDescriptor, KeyMode};
-    use telepane_proto::{KeyState, MouseButton, SessionNegotiation, SessionRole, PROTOCOL_VERSION};
+    use telepane_proto::{
+        KeyState, MouseButton, SessionNegotiation, SessionRole, PROTOCOL_VERSION,
+    };
 
     #[tokio::test]
     async fn loopback_transfers_framed_negotiation_and_control_messages_end_to_end() {
