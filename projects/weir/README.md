@@ -1,5 +1,7 @@
 # Weir
 
+> **Status**: Alpha (`v0.1.0`) — Pure-Rust HPKE authentication, split-tunnel policy engine, and helper IPC protocol crates are implemented and tested; OS-specific TUN/privileged helper daemon adapters are planned as separate leaf crates.
+
 An independent, clean-room **Zero-Trust Split-Tunnel Networking** toolkit written in pure Rust (`MIT OR Apache-2.0`).
 
 ## Architecture
@@ -15,6 +17,18 @@ Weir separates cryptographic device authentication, pure split-tunnel routing de
 - `weir-hpke`: X25519 device keypairs and authenticated challenge sealing/opening.
 - `weir-policy`: Pure split-tunnel policy validation, deterministic physical adapter selection, and routing decision state machine.
 - `weir-helper-proto`: Bounded JSON-over-pipe/UDS IPC contract between an unprivileged UI client and an on-demand elevated network helper.
+
+## Quickstart
+
+Run either self-contained example in a single command (uses RFC 5737 / RFC 2606 documentation placeholders and freshly generated ephemeral keys):
+
+```bash
+# 1. X25519 + HKDF-SHA256 + AES-256-GCM challenge sealing, opening, and AAD tamper rejection
+cargo run -p weir-hpke --example handshake_demo
+
+# 2. Split-tunnel policy validation and 3-scenario routing simulation (DirectOffice, SplitTunnelVpn, Conflict)
+cargo run -p weir-policy --example policy_sim
+```
 
 ## Testing
 

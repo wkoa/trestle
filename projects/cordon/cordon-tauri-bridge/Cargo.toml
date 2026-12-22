@@ -1,0 +1,24 @@
+[package]
+name = "cordon-tauri-bridge"
+description = "Pure-Rust Tauri 2 IPC DTOs and server-side HITL consent state bridge over cordon-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+cordon-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true

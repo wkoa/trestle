@@ -15,8 +15,8 @@ workspace = true
 cordon-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 chrono.workspace = true
-tokio.workspace = true

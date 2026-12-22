@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "projects/cordon/cordon-core",
     "projects/cordon/cordon-mcp",
+    "projects/cordon/cordon-tauri-bridge",
     "projects/waybook/waybook-spec",
     "projects/waybook/waybook-runtime",
     "projects/waybook/waybook-eval",
+    "projects/waybook/waybook-cordon",
     "projects/waybook/waybook-cli",
     "projects/weir/weir-hpke",
     "projects/weir/weir-policy",
@@ -57,9 +59,11 @@ zeroize = { version = "1.8", features = ["derive"] }
 # Internal workspace crates (strictly acyclic DAG)
 cordon-core = { path = "projects/cordon/cordon-core", version = "0.1.0" }
 cordon-mcp = { path = "projects/cordon/cordon-mcp", version = "0.1.0" }
+cordon-tauri-bridge = { path = "projects/cordon/cordon-tauri-bridge", version = "0.1.0" }
 waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
 waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
 waybook-eval = { path = "projects/waybook/waybook-eval", version = "0.1.0" }
+waybook-cordon = { path = "projects/waybook/waybook-cordon", version = "0.1.0" }
 weir-hpke = { path = "projects/weir/weir-hpke", version = "0.1.0" }
 weir-policy = { path = "projects/weir/weir-policy", version = "0.1.0" }
 weir-helper-proto = { path = "projects/weir/weir-helper-proto", version = "0.1.0" }

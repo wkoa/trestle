@@ -1,6 +1,6 @@
 [package]
 name = "waybook-cli"
-description = "CLI for validating and inspecting Waybook executable SOP documents"
+description = "CLI for validating, inspecting, and running Waybook executable SOP documents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,10 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+waybook-eval.workspace = true
+waybook-runtime.workspace = true
 waybook-spec.workspace = true

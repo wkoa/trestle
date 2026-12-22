@@ -53,8 +53,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
-      - name: Smoke test waybook-cli
-        run: cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+      - name: Smoke test CLI and examples
+        run: |
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+          cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
+          cargo run -p cordon-mcp --example stdio_demo -- --self-test
+          cargo run -p weir-hpke --example handshake_demo
+          cargo run -p weir-policy --example policy_sim
+          cargo run -p telepane-rtc --example loopback_session
 
   rust-macos:
     name: Rust (macos-latest)
@@ -75,5 +81,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
-      - name: Smoke test waybook-cli
-        run: cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+      - name: Smoke test CLI and examples
+        run: |
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+          cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
+          cargo run -p cordon-mcp --example stdio_demo -- --self-test
+          cargo run -p weir-hpke --example handshake_demo
+          cargo run -p weir-policy --example policy_sim
+          cargo run -p telepane-rtc --example loopback_session

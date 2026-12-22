@@ -25,15 +25,22 @@ waybook  (depends only on abstract ActionExecutor; optional adapter for cordon)
 ## Quick Start
 
 ```bash
-# Run clean-room & leak guard
+# Run clean-room & public-readiness guards
 python3 scripts/check_leaks.py
+python3 scripts/check_public_readiness.py
 
-# Build and test all workspace crates
+# Build and test all 15 workspace crates
 cargo test --workspace
 
-# Validate a sample executable SOP with Waybook CLI
-cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+# Run end-to-end developer demos (zero external services required)
+cargo run -p cordon-mcp --example stdio_demo -- --self-test
+cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
+cargo run -p weir-hpke --example handshake_demo
+cargo run -p weir-policy --example policy_sim
+cargo run -p telepane-rtc --example loopback_session
 ```
+
+See [docs/TAURI-INTEGRATION.md](docs/TAURI-INTEGRATION.md) for wiring `cordon-tauri-bridge` into a Tauri 2 desktop shell, and [AGENTS.md](AGENTS.md) for the repository's clean-room Agent Constitution.
 
 ## Licensing & Governance
 

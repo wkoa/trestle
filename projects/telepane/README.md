@@ -1,5 +1,7 @@
 # Telepane
 
+> **Status**: Alpha (`v0.1.0`) — Pure-Rust protocol framing, screen-capture traits + `SyntheticCapturer`, desktop-guarded input dispatcher, and `InMemoryLoopbackChannel` transport are implemented and tested; native OS screen capture, OS input injection, live WebRTC peer connections, and GPU viewer adapters are planned as separate leaf crates.
+
 A clean-room, permissively dual-licensed (`MIT OR Apache-2.0`) Rust core for lightweight attended remote assistance built around WebRTC media/DataChannels and native GPU windowing.
 
 ## Design Principles
@@ -17,6 +19,14 @@ telepane-proto    (zero internal deps — protocol messages & length-prefixed fr
 telepane-capture  (depends on telepane-proto — capture traits, VideoFrame, SyntheticCapturer)
 telepane-input    (depends on telepane-proto — DesktopContextGuard, InputInjector, SafeInputDispatcher)
 telepane-rtc      (depends on telepane-proto — ICE/RTC config, DataChannelTransport, InMemoryLoopbackChannel)
+```
+
+## Quickstart
+
+Run the end-to-end async in-memory controller <-> host remote assistance session in a single command (negotiates `ManualApproveOnly`, captures a frame from `SyntheticCapturer`, streams framed control messages over `InMemoryLoopbackChannel`, demonstrates desktop-switch-before-text-sequence, and releases held modifiers automatically on `SessionClose`):
+
+```bash
+cargo run -p telepane-rtc --example loopback_session
 ```
 
 ## Quick Verification

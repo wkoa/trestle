@@ -17,3 +17,7 @@ serde.workspace = true
 telepane-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+telepane-capture.workspace = true
+telepane-input.workspace = true

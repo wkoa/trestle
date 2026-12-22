@@ -18,4 +18,25 @@ Agent-native applications should never maintain separate authorization logic for
 ## Crates
 
 - `cordon-core`: Action registry, risk policy, Ed25519 consent authority, and hash-chained audit log.
-- `cordon-mcp`: JSON-RPC 2.0 Model Context Protocol (MCP) bridge over `cordon-core`.
+- `cordon-mcp`: JSON-RPC 2.0 Model Context Protocol (MCP) dispatcher and newline-delimited async `stdio` transport over `cordon-core`.
+- `cordon-tauri-bridge`: Framework-agnostic Tauri 2 IPC bridge (`TauriCordonBridge`) exposing camelCase pending-consent DTOs while keeping Ed25519 signing keys and original request parameters strictly inside Rust (see [docs/TAURI-INTEGRATION.md](../../docs/TAURI-INTEGRATION.md)).
+
+## Quickstart
+
+Run the self-contained MCP `stdio` walkthrough (`L0` allow -> `L2` challenge -> Ed25519 ticket sign -> `L2` allow -> `L3` hard-deny -> SHA-256 audit chain verification):
+
+```bash
+cargo run -p cordon-mcp --example stdio_demo -- --self-test
+```
+
+Launch the demo server in live MCP `stdio` mode for MCP clients (newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`, diagnostic output on `stderr`):
+
+```bash
+cargo run -p cordon-mcp --example stdio_demo
+```
+
+Run Cordon unit tests:
+
+```bash
+cargo test -p cordon-core -p cordon-mcp
+```

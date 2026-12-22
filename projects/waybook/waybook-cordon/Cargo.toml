@@ -1,0 +1,24 @@
+[package]
+name = "waybook-cordon"
+description = "Optional adapter bridging Waybook StepExecutor to Cordon ActionRegistry and Ed25519 HITL consent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cordon-core.workspace = true
+serde_json.workspace = true
+waybook-runtime.workspace = true
+waybook-spec.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tokio.workspace = true
+waybook-eval.workspace = true
