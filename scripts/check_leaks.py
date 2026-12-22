@@ -16,7 +16,13 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 SKIP_DIRS = {".git", "target", "node_modules", "dist"}
-SKIP_FILES = {"check_leaks.py", "LICENSE-MIT", "LICENSE-APACHE", "deny.toml"}
+SKIP_FILES = {
+    "check_leaks.py",
+    "check_public_readiness.py",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "deny.toml",
+}
 
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private-key-pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----")),
