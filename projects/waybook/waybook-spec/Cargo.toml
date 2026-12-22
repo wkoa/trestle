@@ -1,0 +1,16 @@
+[package]
+name = "waybook-spec"
+description = "Markdown + YAML frontmatter parser and static validator for Waybook executable SOPs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "telepane-rtc"
+description = "Transport-agnostic WebRTC media and DataChannel abstractions for Telepane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+telepane-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

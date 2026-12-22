@@ -1,0 +1,20 @@
+[package]
+name = "weir-policy"
+description = "Pure, IO-free zero-trust split-tunnel routing policy and decision state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ipnet.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

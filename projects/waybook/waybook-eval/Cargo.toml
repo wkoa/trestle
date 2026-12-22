@@ -1,0 +1,22 @@
+[package]
+name = "waybook-eval"
+description = "Drift detection, tool-schema contract checks, and golden-trace regression evaluator for Waybook SOPs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+waybook-runtime.workspace = true
+waybook-spec.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

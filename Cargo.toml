@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "projects/cordon/cordon-core",
+    "projects/cordon/cordon-mcp",
+    "projects/waybook/waybook-spec",
+    "projects/waybook/waybook-runtime",
+    "projects/waybook/waybook-eval",
+    "projects/waybook/waybook-cli",
+    "projects/weir/weir-hpke",
+    "projects/weir/weir-policy",
+    "projects/weir/weir-helper-proto",
+    "projects/telepane/telepane-proto",
+    "projects/telepane/telepane-capture",
+    "projects/telepane/telepane-input",
+    "projects/telepane/telepane-rtc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wkoa/trestle"
+authors = ["Trestle Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+hex = "0.4"
+hkdf = "0.12"
+ipnet = { version = "2.10", features = ["serde"] }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1.11", features = ["serde", "v4"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Internal workspace crates (strictly acyclic DAG)
+cordon-core = { path = "projects/cordon/cordon-core", version = "0.1.0" }
+cordon-mcp = { path = "projects/cordon/cordon-mcp", version = "0.1.0" }
+waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
+waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
+waybook-eval = { path = "projects/waybook/waybook-eval", version = "0.1.0" }
+weir-hpke = { path = "projects/weir/weir-hpke", version = "0.1.0" }
+weir-policy = { path = "projects/weir/weir-policy", version = "0.1.0" }
+weir-helper-proto = { path = "projects/weir/weir-helper-proto", version = "0.1.0" }
+telepane-proto = { path = "projects/telepane/telepane-proto", version = "0.1.0" }
+telepane-capture = { path = "projects/telepane/telepane-capture", version = "0.1.0" }
+telepane-input = { path = "projects/telepane/telepane-input", version = "0.1.0" }
+telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "0.1.0" }

@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+node_modules/
+dist/
+*.sqlite
+*.db
+Cargo.lock
