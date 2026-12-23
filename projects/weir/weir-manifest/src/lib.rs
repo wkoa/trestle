@@ -1,7 +1,9 @@
 //! Weir Manifest: clean-room external deployment profile loader and
 //! Ed25519-signed release manifest verifier with strict signature checking,
-//! channel pinning, key revocation, anti-downgrade SemVer enforcement, and
-//! streaming SHA-256 artifact verification.
+//! channel pinning, key revocation, anti-downgrade SemVer enforcement,
+//! Android APK OTA verification (application ID, `versionCode`, `min_sdk`,
+//! and release signing certificate SHA-256 pinning), and streaming SHA-256
+//! artifact verification.
 //!
 //! # Signing Format (`weir-release-manifest-v2`)
 //!
@@ -45,6 +47,7 @@
 //!         filename: "weir-1.2.0-linux-x86_64.tar.gz".into(),
 //!         sha256_hex: sha256_hex(payload),
 //!         size_bytes: u64::try_from(payload.len())?,
+//!         android: None,
 //!     }],
 //! };
 //! let signed = signer.sign(manifest)?;
@@ -71,6 +74,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use weir_policy::{PolicyError, SplitPolicy};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -95,6 +99,15 @@ pub const MAX_CHANNEL_LEN: usize = 64;
 
 /// Maximum permitted length (in bytes) of [`ArtifactEntry::target_os`] and `target_arch`.
 pub const MAX_TARGET_LABEL_LEN: usize = 64;
+
+/// Maximum permitted length (in bytes) of [`AndroidApkMetadata::package_name`].
+pub const MAX_ANDROID_PACKAGE_NAME_LEN: usize = 128;
+
+/// Minimum supported Android API level for [`AndroidApkMetadata::min_sdk`].
+pub const MIN_ANDROID_SDK: u32 = 21;
+
+/// Maximum supported Android API level for [`AndroidApkMetadata::min_sdk`].
+pub const MAX_ANDROID_SDK: u32 = 64;
 
 /// Default maximum allowed future clock skew (5 minutes) for `published_at > now`.
 pub const DEFAULT_MAX_FUTURE_SKEW_SECS: u32 = 300;
@@ -198,6 +211,54 @@ pub enum ManifestError {
     /// I/O error encountered while streaming an artifact reader.
     #[error("artifact I/O error: {0}")]
     Io(String),
+    /// Matched Android artifact entry does not include required [`AndroidApkMetadata`].
+    #[error("artifact '{target_os}/{target_arch}' is missing required Android APK metadata")]
+    MissingAndroidMetadata {
+        /// Artifact target operating system label.
+        target_os: String,
+        /// Artifact target architecture label.
+        target_arch: String,
+    },
+    /// Android APK package name did not match the device's expected application ID.
+    #[error("Android package mismatch: expected '{expected}', got '{actual}'")]
+    AndroidPackageMismatch {
+        /// Expected Android application ID.
+        expected: String,
+        /// Actual Android application ID declared in the signed manifest.
+        actual: String,
+    },
+    /// Candidate Android `versionCode` is older than the currently installed `versionCode`.
+    #[error(
+        "Android versionCode downgrade rejected: candidate {candidate} is older than current {current}"
+    )]
+    AndroidVersionCodeDowngrade {
+        /// Currently installed Android `versionCode`.
+        current: u64,
+        /// Candidate Android `versionCode` from the signed manifest.
+        candidate: u64,
+    },
+    /// Android APK signing certificate SHA-256 fingerprint did not match the pinned fingerprint.
+    #[error("Android signing certificate SHA-256 mismatch: expected {expected}, got {actual}")]
+    AndroidSigningCertMismatch {
+        /// Expected pinned 64-character lowercase SHA-256 certificate fingerprint.
+        expected: String,
+        /// Actual signing certificate SHA-256 fingerprint declared in the signed manifest.
+        actual: String,
+    },
+    /// No Android artifact matching the requested architecture was present in the manifest.
+    #[error("no Android artifact found for target architecture '{target_arch}'")]
+    AndroidArtifactNotFound {
+        /// Requested Android ABI / CPU architecture label.
+        target_arch: String,
+    },
+    /// Target Android device API level is below the APK's required `min_sdk`.
+    #[error("device Android API level {device_sdk} is below required min_sdk {required_min_sdk}")]
+    AndroidSdkUnsupported {
+        /// Android API level reported by the target device.
+        device_sdk: u32,
+        /// Minimum Android API level required by the APK.
+        required_min_sdk: u32,
+    },
 }
 
 /// Strict three-part semantic version (`MAJOR.MINOR.PATCH`) for monotonic upgrades.
@@ -318,12 +379,50 @@ impl DeploymentProfile {
     }
 }
 
+/// Android APK-specific metadata covered by a signed [`ReleaseManifest`] artifact entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidApkMetadata {
+    /// Validated Android application ID (e.g., `"org.trestle.panelagent"`).
+    pub package_name: String,
+    /// Monotonic Android `versionCode` (`>= 1`).
+    pub version_code: u64,
+    /// Minimum Android API level (`21..=64`, e.g., `26` for Android 8.0+).
+    pub min_sdk: u32,
+    /// Expected 64-character lowercase hexadecimal SHA-256 fingerprint of the APK release signing certificate.
+    pub signing_cert_sha256: String,
+}
+
+impl AndroidApkMetadata {
+    /// Validates Android application ID syntax, monotonic `version_code`, `min_sdk` bounds,
+    /// and 64-character lowercase SHA-256 signing certificate fingerprint formatting.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        validate_android_package_name(&self.package_name)?;
+        if self.version_code == 0 {
+            return Err(ManifestError::InvalidManifest(
+                "android version_code must be >= 1".into(),
+            ));
+        }
+        if !(MIN_ANDROID_SDK..=MAX_ANDROID_SDK).contains(&self.min_sdk) {
+            return Err(ManifestError::InvalidManifest(format!(
+                "android min_sdk {} must be within {MIN_ANDROID_SDK}..={MAX_ANDROID_SDK}",
+                self.min_sdk
+            )));
+        }
+        if !is_valid_sha256_hex(&self.signing_cert_sha256) {
+            return Err(ManifestError::InvalidManifest(
+                "android signing_cert_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Downloadable binary artifact entry covered by a signed [`ReleaseManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactEntry {
-    /// Target operating system label (e.g., `"linux"`, `"macos"`, `"windows"`).
+    /// Target operating system label (e.g., `"linux"`, `"macos"`, `"windows"`, `"android"`).
     pub target_os: String,
-    /// Target CPU architecture label (e.g., `"x86_64"`, `"aarch64"`).
+    /// Target CPU architecture label (e.g., `"x86_64"`, `"aarch64"`, `"arm64-v8a"`).
     pub target_arch: String,
     /// Safe single-component artifact filename (no separators, traversal, colons, or reserved names).
     pub filename: String,
@@ -331,10 +430,14 @@ pub struct ArtifactEntry {
     pub sha256_hex: String,
     /// Expected exact byte size of the artifact (`> 0`).
     pub size_bytes: u64,
+    /// Optional Android APK metadata (only permitted for `target_os == "android"` `.apk` entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android: Option<AndroidApkMetadata>,
 }
 
 impl ArtifactEntry {
-    /// Validates filename safety, target labels, size, and SHA-256 hex formatting.
+    /// Validates filename safety, target labels, size, SHA-256 hex formatting, and optional
+    /// Android APK metadata invariants.
     pub fn validate(&self) -> Result<(), ManifestError> {
         validate_target_label("target_os", &self.target_os)?;
         validate_target_label("target_arch", &self.target_arch)?;
@@ -344,18 +447,56 @@ impl ArtifactEntry {
                 "artifact size_bytes must be greater than zero".into(),
             ));
         }
-        let valid_sha = self.sha256_hex.len() == 64
-            && self
-                .sha256_hex
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !valid_sha {
+        if !is_valid_sha256_hex(&self.sha256_hex) {
             return Err(ManifestError::InvalidManifest(
                 "artifact sha256_hex must be 64 lowercase hex characters".into(),
             ));
         }
+        if let Some(android) = &self.android {
+            if self.target_os != "android" {
+                return Err(ManifestError::InvalidManifest(
+                    "android metadata is only valid when target_os is 'android'".into(),
+                ));
+            }
+            if !self.filename.ends_with(".apk") {
+                return Err(ManifestError::InvalidManifest(
+                    "android artifact filename must end with '.apk'".into(),
+                ));
+            }
+            android.validate()?;
+        }
         Ok(())
     }
+}
+
+/// Caller-supplied device state and policy pins for Android APK OTA verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidUpgradeContext {
+    /// Expected pinned release channel (e.g., `"stable"`).
+    pub expected_channel: String,
+    /// Target Android ABI / CPU architecture label (e.g., `"arm64-v8a"`).
+    pub target_arch: String,
+    /// Expected Android application ID (e.g., `"org.trestle.panelagent"`).
+    pub expected_package_name: String,
+    /// Expected 64-character lowercase hexadecimal SHA-256 fingerprint of the APK signing certificate.
+    pub pinned_signing_cert_sha256: String,
+    /// Currently installed semantic version on the device.
+    pub current_version: SemVer,
+    /// Currently installed Android monotonic `versionCode` on the device.
+    pub current_version_code: u64,
+    /// Android API level reported by the target device.
+    pub device_sdk: u32,
+}
+
+/// Result of a verified Android APK OTA upgrade check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAndroidUpgrade {
+    /// Verified candidate semantic version from the signed manifest.
+    pub version: SemVer,
+    /// Matched signed Android artifact entry (ready for [`verify_artifact_reader`]).
+    pub artifact: ArtifactEntry,
+    /// Validated Android APK metadata extracted from `artifact`.
+    pub android: AndroidApkMetadata,
 }
 
 /// Unsigned release manifest payload before Ed25519 signing.
@@ -674,6 +815,144 @@ impl ManifestVerifier {
             now,
             max_future_skew_secs,
         )
+    }
+
+    /// Verifies an Android APK OTA upgrade for unattended Device Owner MDM rollouts using
+    /// default future clock skew ([`DEFAULT_MAX_FUTURE_SKEW_SECS`] = 300s).
+    ///
+    /// Enforces all channel-pinned Ed25519 manifest checks via
+    /// [`Self::verify_upgrade_for_channel`], then verifies the target `"android"` artifact
+    /// presence, [`AndroidApkMetadata`] presence, application ID pinning, monotonic
+    /// `versionCode` anti-downgrade, `device_sdk >= min_sdk` compatibility, and
+    /// constant-time release signing certificate SHA-256 pinning.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use chrono::{Duration, Utc};
+    /// use weir_manifest::{
+    ///     sha256_hex, AndroidApkMetadata, AndroidUpgradeContext, ArtifactEntry,
+    ///     ManifestSigner, ManifestVerifier, ReleaseManifest, SemVer,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let signer = ManifestSigner::generate("panel-ota-2026")?;
+    /// let mut pinned = BTreeMap::new();
+    /// pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+    /// let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned)?;
+    ///
+    /// let now = Utc::now();
+    /// let apk_bytes = b"example-android-panel-apk-payload";
+    /// let cert_sha256 = sha256_hex(b"example-release-signing-cert-der");
+    /// let manifest = ReleaseManifest {
+    ///     channel: "stable".into(),
+    ///     version: "2.1.0".into(),
+    ///     published_at: now - Duration::minutes(1),
+    ///     expires_at: now + Duration::days(7),
+    ///     min_compatible_version: Some("2.0.0".into()),
+    ///     artifacts: vec![ArtifactEntry {
+    ///         target_os: "android".into(),
+    ///         target_arch: "arm64-v8a".into(),
+    ///         filename: "panel-agent-2.1.0-arm64-v8a.apk".into(),
+    ///         sha256_hex: sha256_hex(apk_bytes),
+    ///         size_bytes: u64::try_from(apk_bytes.len())?,
+    ///         android: Some(AndroidApkMetadata {
+    ///             package_name: "org.trestle.panelagent".into(),
+    ///             version_code: 20100,
+    ///             min_sdk: 26,
+    ///             signing_cert_sha256: cert_sha256.clone(),
+    ///         }),
+    ///     }],
+    /// };
+    /// let signed = signer.sign(manifest)?;
+    ///
+    /// let ctx = AndroidUpgradeContext {
+    ///     expected_channel: "stable".into(),
+    ///     target_arch: "arm64-v8a".into(),
+    ///     expected_package_name: "org.trestle.panelagent".into(),
+    ///     pinned_signing_cert_sha256: cert_sha256,
+    ///     current_version: SemVer::new(2, 0, 0),
+    ///     current_version_code: 20000,
+    ///     device_sdk: 31,
+    /// };
+    /// let verified = verifier.verify_android_upgrade(&signed, &ctx, now)?;
+    /// assert_eq!(verified.version, SemVer::new(2, 1, 0));
+    /// assert_eq!(verified.android.version_code, 20100);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn verify_android_upgrade(
+        &self,
+        signed: &SignedReleaseManifest,
+        ctx: &AndroidUpgradeContext,
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedAndroidUpgrade, ManifestError> {
+        self.verify_android_upgrade_with_skew(signed, ctx, now, DEFAULT_MAX_FUTURE_SKEW_SECS)
+    }
+
+    /// Same as [`Self::verify_android_upgrade`], allowing a custom maximum future clock skew
+    /// in seconds.
+    pub fn verify_android_upgrade_with_skew(
+        &self,
+        signed: &SignedReleaseManifest,
+        ctx: &AndroidUpgradeContext,
+        now: DateTime<Utc>,
+        max_future_skew_secs: u32,
+    ) -> Result<VerifiedAndroidUpgrade, ManifestError> {
+        let version = self.verify_upgrade_for_channel_with_skew(
+            signed,
+            &ctx.expected_channel,
+            ctx.current_version,
+            now,
+            max_future_skew_secs,
+        )?;
+        let Some(artifact) = signed.manifest.artifact_for("android", &ctx.target_arch) else {
+            return Err(ManifestError::AndroidArtifactNotFound {
+                target_arch: ctx.target_arch.clone(),
+            });
+        };
+        let Some(android) = &artifact.android else {
+            return Err(ManifestError::MissingAndroidMetadata {
+                target_os: artifact.target_os.clone(),
+                target_arch: artifact.target_arch.clone(),
+            });
+        };
+        if android.package_name != ctx.expected_package_name {
+            return Err(ManifestError::AndroidPackageMismatch {
+                expected: ctx.expected_package_name.clone(),
+                actual: android.package_name.clone(),
+            });
+        }
+        if android.version_code < ctx.current_version_code {
+            return Err(ManifestError::AndroidVersionCodeDowngrade {
+                current: ctx.current_version_code,
+                candidate: android.version_code,
+            });
+        }
+        if ctx.device_sdk < android.min_sdk {
+            return Err(ManifestError::AndroidSdkUnsupported {
+                device_sdk: ctx.device_sdk,
+                required_min_sdk: android.min_sdk,
+            });
+        }
+        let cert_matches = bool::from(
+            android
+                .signing_cert_sha256
+                .as_bytes()
+                .ct_eq(ctx.pinned_signing_cert_sha256.as_bytes()),
+        );
+        if !cert_matches {
+            return Err(ManifestError::AndroidSigningCertMismatch {
+                expected: ctx.pinned_signing_cert_sha256.clone(),
+                actual: android.signing_cert_sha256.clone(),
+            });
+        }
+        Ok(VerifiedAndroidUpgrade {
+            version,
+            artifact: artifact.clone(),
+            android: android.clone(),
+        })
     }
 
     fn verify_upgrade_inner(
@@ -998,6 +1277,47 @@ fn validate_artifact_filename(filename: &str) -> Result<(), ManifestError> {
     Ok(())
 }
 
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_android_package_name(package_name: &str) -> Result<(), ManifestError> {
+    if package_name.is_empty() || package_name.len() > MAX_ANDROID_PACKAGE_NAME_LEN {
+        return Err(ManifestError::InvalidManifest(format!(
+            "android package_name '{package_name}' must be 1..={MAX_ANDROID_PACKAGE_NAME_LEN} bytes"
+        )));
+    }
+    if package_name.starts_with('.') || package_name.ends_with('.') || package_name.contains("..") {
+        return Err(ManifestError::InvalidManifest(format!(
+            "android package_name '{package_name}' must not have leading, trailing, or consecutive dots"
+        )));
+    }
+    let mut segment_count: usize = 0;
+    for segment in package_name.split('.') {
+        segment_count += 1;
+        let Some(&first) = segment.as_bytes().first() else {
+            return Err(ManifestError::InvalidManifest(format!(
+                "android package_name '{package_name}' contains an empty segment"
+            )));
+        };
+        if !first.is_ascii_alphabetic()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(ManifestError::InvalidManifest(format!(
+                "android package_name '{package_name}' contains an invalid segment '{segment}'"
+            )));
+        }
+    }
+    if segment_count < 2 {
+        return Err(ManifestError::InvalidManifest(format!(
+            "android package_name '{package_name}' must contain at least 2 dot-separated segments"
+        )));
+    }
+    Ok(())
+}
+
 fn is_safe_identifier_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
 }
@@ -1121,6 +1441,7 @@ mod tests {
                 filename: "weir-client-1.2.0.msi".into(),
                 sha256_hex: sha256_hex(payload),
                 size_bytes: u64::try_from(payload.len()).unwrap(),
+                android: None,
             }],
         }
     }
@@ -1401,6 +1722,7 @@ mod tests {
             filename: "weir-1.2.0-linux-x86_64.tar.gz".into(),
             sha256_hex: sha256_hex(&payload),
             size_bytes: u64::try_from(payload.len()).unwrap(),
+            android: None,
         };
 
         assert!(verify_artifact_reader(&entry, Cursor::new(&payload)).is_ok());
@@ -1475,6 +1797,7 @@ mod tests {
                 filename: bad_name.into(),
                 sha256_hex: valid_sha.clone(),
                 size_bytes: 2,
+                android: None,
             };
             assert!(
                 matches!(entry.validate(), Err(ManifestError::InvalidManifest(_))),
@@ -1569,5 +1892,336 @@ mod tests {
         assert!(SemVer::parse("v1.2.3").is_err());
         assert!(SemVer::parse("01.2.3").is_err());
         assert!(SemVer::parse("1.2").is_err());
+    }
+
+    fn sample_android_metadata(cert_sha256: &str) -> AndroidApkMetadata {
+        AndroidApkMetadata {
+            package_name: "org.trestle.panelagent".into(),
+            version_code: 20100,
+            min_sdk: 26,
+            signing_cert_sha256: cert_sha256.into(),
+        }
+    }
+
+    fn sample_android_manifest(
+        now: DateTime<Utc>,
+        version: &str,
+        apk_payload: &[u8],
+        android: Option<AndroidApkMetadata>,
+    ) -> ReleaseManifest {
+        ReleaseManifest {
+            channel: "stable".into(),
+            version: version.into(),
+            published_at: now - Duration::minutes(5),
+            expires_at: now + Duration::days(7),
+            min_compatible_version: Some("2.0.0".into()),
+            artifacts: vec![ArtifactEntry {
+                target_os: "android".into(),
+                target_arch: "arm64-v8a".into(),
+                filename: format!("panel-agent-{version}-arm64-v8a.apk"),
+                sha256_hex: sha256_hex(apk_payload),
+                size_bytes: u64::try_from(apk_payload.len()).unwrap(),
+                android,
+            }],
+        }
+    }
+
+    #[test]
+    fn android_apk_metadata_validation_and_artifact_invariants() {
+        let cert_sha = sha256_hex(b"example-android-release-cert");
+
+        // Valid package names and boundary values.
+        for good_pkg in [
+            "org.trestle.panelagent",
+            "com.example.panel_ops2",
+            "a.b",
+            &format!("a.{}", "b".repeat(MAX_ANDROID_PACKAGE_NAME_LEN - 2)),
+        ] {
+            let meta = AndroidApkMetadata {
+                package_name: good_pkg.into(),
+                version_code: 1,
+                min_sdk: MIN_ANDROID_SDK,
+                signing_cert_sha256: cert_sha.clone(),
+            };
+            assert!(meta.validate().is_ok(), "expected valid pkg {good_pkg:?}");
+        }
+
+        let max_sdk_meta = AndroidApkMetadata {
+            min_sdk: MAX_ANDROID_SDK,
+            ..sample_android_metadata(&cert_sha)
+        };
+        assert!(max_sdk_meta.validate().is_ok());
+
+        // Invalid package names.
+        let too_long_pkg = format!("a.{}", "b".repeat(MAX_ANDROID_PACKAGE_NAME_LEN - 1));
+        for bad_pkg in [
+            "",
+            "single",
+            ".org.trestle",
+            "org.trestle.",
+            "org..trestle",
+            "org.1panel",
+            "org._panel",
+            "org.trestle-panel",
+            "org.trestle.panel app",
+            "org.trestle.panel\n",
+            "org.tréstle.panel",
+            too_long_pkg.as_str(),
+        ] {
+            let meta = AndroidApkMetadata {
+                package_name: bad_pkg.into(),
+                ..sample_android_metadata(&cert_sha)
+            };
+            assert!(
+                matches!(meta.validate(), Err(ManifestError::InvalidManifest(_))),
+                "package_name {bad_pkg:?} should be rejected"
+            );
+        }
+
+        // Invalid version_code (0).
+        let zero_vc = AndroidApkMetadata {
+            version_code: 0,
+            ..sample_android_metadata(&cert_sha)
+        };
+        assert!(matches!(
+            zero_vc.validate(),
+            Err(ManifestError::InvalidManifest(_))
+        ));
+
+        // Invalid min_sdk outside 21..=64.
+        for bad_sdk in [0, 19, 20, 65, 100] {
+            let bad = AndroidApkMetadata {
+                min_sdk: bad_sdk,
+                ..sample_android_metadata(&cert_sha)
+            };
+            assert!(
+                matches!(bad.validate(), Err(ManifestError::InvalidManifest(_))),
+                "min_sdk {bad_sdk} should be rejected"
+            );
+        }
+
+        // Invalid signing_cert_sha256.
+        for bad_cert in [
+            "",
+            &cert_sha.to_ascii_uppercase(),
+            &cert_sha[..63],
+            &format!("{cert_sha}0"),
+            &format!("{}g", &cert_sha[..63]),
+            "aa:bb:cc:dd",
+        ] {
+            let bad = AndroidApkMetadata {
+                signing_cert_sha256: bad_cert.into(),
+                ..sample_android_metadata(&cert_sha)
+            };
+            assert!(
+                matches!(bad.validate(), Err(ManifestError::InvalidManifest(_))),
+                "signing_cert_sha256 {bad_cert:?} should be rejected"
+            );
+        }
+
+        // ArtifactEntry with Android metadata requires target_os == "android" and `.apk` suffix.
+        let payload = b"demo-apk-bytes";
+        let wrong_os = ArtifactEntry {
+            target_os: "linux".into(),
+            target_arch: "arm64-v8a".into(),
+            filename: "panel-agent-2.1.0.apk".into(),
+            sha256_hex: sha256_hex(payload),
+            size_bytes: u64::try_from(payload.len()).unwrap(),
+            android: Some(sample_android_metadata(&cert_sha)),
+        };
+        assert!(matches!(
+            wrong_os.validate(),
+            Err(ManifestError::InvalidManifest(_))
+        ));
+
+        let wrong_ext = ArtifactEntry {
+            target_os: "android".into(),
+            target_arch: "arm64-v8a".into(),
+            filename: "panel-agent-2.1.0.tar.gz".into(),
+            sha256_hex: sha256_hex(payload),
+            size_bytes: u64::try_from(payload.len()).unwrap(),
+            android: Some(sample_android_metadata(&cert_sha)),
+        };
+        assert!(matches!(
+            wrong_ext.validate(),
+            Err(ManifestError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn artifact_entry_preserves_non_android_json_backward_compatibility() {
+        let sha = sha256_hex(b"desktop-binary");
+        let legacy_json = format!(
+            r#"{{
+              "target_os": "linux",
+              "target_arch": "x86_64",
+              "filename": "weir-1.2.0-linux-x86_64.tar.gz",
+              "sha256_hex": "{sha}",
+              "size_bytes": 14
+            }}"#
+        );
+        let parsed: ArtifactEntry = serde_json::from_str(&legacy_json).unwrap();
+        assert!(parsed.android.is_none());
+        assert!(parsed.validate().is_ok());
+
+        // Serializing a non-Android entry must omit the "android" key.
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("android").is_none());
+
+        // Android entry round-trips cleanly with nested metadata.
+        let cert_sha = sha256_hex(b"example-release-cert");
+        let apk_entry = ArtifactEntry {
+            target_os: "android".into(),
+            target_arch: "arm64-v8a".into(),
+            filename: "panel-agent-2.1.0-arm64-v8a.apk".into(),
+            sha256_hex: sha,
+            size_bytes: 14,
+            android: Some(sample_android_metadata(&cert_sha)),
+        };
+        let apk_json = serde_json::to_string(&apk_entry).unwrap();
+        let decoded: ArtifactEntry = serde_json::from_str(&apk_json).unwrap();
+        assert_eq!(decoded, apk_entry);
+    }
+
+    #[test]
+    fn verify_android_upgrade_enforces_happy_path_and_all_six_error_paths() {
+        let signer = ManifestSigner::generate("panel-ota-2026").unwrap();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+        let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        let now = Utc::now();
+        let apk_bytes = b"clean-room-signed-android-apk-bytes";
+        let cert_sha = sha256_hex(b"example-panel-release-cert-der");
+        let meta = sample_android_metadata(&cert_sha);
+        let manifest = sample_android_manifest(now, "2.1.0", apk_bytes, Some(meta.clone()));
+        let signed = signer.sign(manifest).unwrap();
+
+        let base_ctx = AndroidUpgradeContext {
+            expected_channel: "stable".into(),
+            target_arch: "arm64-v8a".into(),
+            expected_package_name: "org.trestle.panelagent".into(),
+            pinned_signing_cert_sha256: cert_sha.clone(),
+            current_version: SemVer::new(2, 0, 0),
+            current_version_code: 20000,
+            device_sdk: 31,
+        };
+
+        // Happy path (strict upgrade + streaming APK digest check).
+        let verified = verifier
+            .verify_android_upgrade(&signed, &base_ctx, now)
+            .unwrap();
+        assert_eq!(verified.version, SemVer::new(2, 1, 0));
+        assert_eq!(verified.android, meta);
+        assert!(verify_artifact_reader(&verified.artifact, Cursor::new(apk_bytes)).is_ok());
+
+        // Equal versionCode (same build re-verification) is permitted.
+        let mut same_vc_ctx = base_ctx.clone();
+        same_vc_ctx.current_version = SemVer::new(2, 1, 0);
+        same_vc_ctx.current_version_code = 20100;
+        assert!(verifier
+            .verify_android_upgrade(&signed, &same_vc_ctx, now)
+            .is_ok());
+
+        // 1. AndroidArtifactNotFound (missing target architecture).
+        let mut wrong_arch_ctx = base_ctx.clone();
+        wrong_arch_ctx.target_arch = "armeabi-v7a".into();
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &wrong_arch_ctx, now)
+                .unwrap_err(),
+            ManifestError::AndroidArtifactNotFound {
+                target_arch: "armeabi-v7a".into(),
+            }
+        );
+
+        // 2. MissingAndroidMetadata (signed android artifact omits `android` block).
+        let missing_meta_manifest = sample_android_manifest(now, "2.1.0", apk_bytes, None);
+        let signed_missing_meta = signer.sign(missing_meta_manifest).unwrap();
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed_missing_meta, &base_ctx, now)
+                .unwrap_err(),
+            ManifestError::MissingAndroidMetadata {
+                target_os: "android".into(),
+                target_arch: "arm64-v8a".into(),
+            }
+        );
+
+        // 3. AndroidPackageMismatch.
+        let mut wrong_pkg_ctx = base_ctx.clone();
+        wrong_pkg_ctx.expected_package_name = "com.example.otherpanel".into();
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &wrong_pkg_ctx, now)
+                .unwrap_err(),
+            ManifestError::AndroidPackageMismatch {
+                expected: "com.example.otherpanel".into(),
+                actual: "org.trestle.panelagent".into(),
+            }
+        );
+
+        // 4. AndroidVersionCodeDowngrade (even when SemVer advances 2.0.0 -> 2.1.0!).
+        let mut vc_downgrade_ctx = base_ctx.clone();
+        vc_downgrade_ctx.current_version_code = 20200;
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &vc_downgrade_ctx, now)
+                .unwrap_err(),
+            ManifestError::AndroidVersionCodeDowngrade {
+                current: 20200,
+                candidate: 20100,
+            }
+        );
+
+        // 5. AndroidSdkUnsupported (device_sdk < min_sdk).
+        let mut old_sdk_ctx = base_ctx.clone();
+        old_sdk_ctx.device_sdk = 25;
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &old_sdk_ctx, now)
+                .unwrap_err(),
+            ManifestError::AndroidSdkUnsupported {
+                device_sdk: 25,
+                required_min_sdk: 26,
+            }
+        );
+
+        // 6. AndroidSigningCertMismatch.
+        let other_cert = sha256_hex(b"example-rogue-signing-cert-der");
+        let mut wrong_cert_ctx = base_ctx.clone();
+        wrong_cert_ctx.pinned_signing_cert_sha256 = other_cert.clone();
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &wrong_cert_ctx, now)
+                .unwrap_err(),
+            ManifestError::AndroidSigningCertMismatch {
+                expected: other_cert,
+                actual: cert_sha,
+            }
+        );
+
+        // Upstream cryptographic tamper check: mutating AndroidApkMetadata invalidates Ed25519 signature.
+        let mut tampered_android = signed.clone();
+        if let Some(android) = tampered_android.manifest.artifacts[0].android.as_mut() {
+            android.version_code = 99999;
+        }
+        assert!(matches!(
+            verifier.verify_android_upgrade(&tampered_android, &base_ctx, now),
+            Err(ManifestError::InvalidSignature(_))
+        ));
+
+        // Upstream channel pin check is enforced before Android checks.
+        let mut beta_ctx = base_ctx;
+        beta_ctx.expected_channel = "beta".into();
+        assert_eq!(
+            verifier
+                .verify_android_upgrade(&signed, &beta_ctx, now)
+                .unwrap_err(),
+            ManifestError::ChannelMismatch {
+                expected: "beta".into(),
+                actual: "stable".into(),
+            }
+        );
     }
 }

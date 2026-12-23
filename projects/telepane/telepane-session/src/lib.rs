@@ -32,13 +32,7 @@
 //! }
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let displays = vec![DisplayDescriptor {
-//!     id: 0,
-//!     width: 1920,
-//!     height: 1080,
-//!     scale_factor: 1.0,
-//!     is_primary: true,
-//! }];
+//! let displays = vec![DisplayDescriptor::new(0, 1920, 1080, 1.0, true)];
 //! let mut host = HostSession::new(
 //!     HostPolicy::default(),
 //!     displays,
@@ -678,7 +672,8 @@ where
                     Ok(HostEvent::Ignored)
                 }
             }
-            ControlMessage::PointerMove { display_id, .. } => {
+            ControlMessage::PointerMove { display_id, .. }
+            | ControlMessage::TouchEvent { display_id, .. } => {
                 let Some(target) = self.displays.iter().find(|d| d.id == *display_id).copied()
                 else {
                     return Err(SessionError::UnknownDisplay(*display_id));
@@ -689,7 +684,8 @@ where
             ControlMessage::PointerButton { .. }
             | ControlMessage::PointerScroll { .. }
             | ControlMessage::KeyEvent { .. }
-            | ControlMessage::TextSequence { .. } => {
+            | ControlMessage::TextSequence { .. }
+            | ControlMessage::SystemAction { .. } => {
                 let Some(active) = self.active_display().copied() else {
                     return Err(SessionError::UnknownDisplay(self.active_display_id));
                 };
@@ -808,7 +804,8 @@ mod tests {
     use std::rc::Rc;
 
     use telepane_proto::{
-        ButtonState, DesktopContext, KeyMode, KeyState, MouseButton, ValidationError,
+        ButtonState, DesktopContext, KeyMode, KeyState, MouseButton, SystemActionKind, TouchPhase,
+        ValidationError,
     };
     use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -830,6 +827,8 @@ mod tests {
         Key(u32, KeyState),
         Text(String),
         ReleaseModifiers,
+        Touch(u32, u32, TouchPhase, u32, u32),
+        SystemAction(SystemActionKind),
     }
 
     struct RecordingInjector {
@@ -874,24 +873,32 @@ mod tests {
             self.ops.borrow_mut().push(Op::ReleaseModifiers);
             Ok(())
         }
+
+        fn inject_touch(
+            &mut self,
+            display_id: u32,
+            pointer_id: u32,
+            phase: TouchPhase,
+            x: u32,
+            y: u32,
+            _pressure: f32,
+        ) -> Result<(), InputError> {
+            self.ops
+                .borrow_mut()
+                .push(Op::Touch(display_id, pointer_id, phase, x, y));
+            Ok(())
+        }
+
+        fn inject_system_action(&mut self, action: SystemActionKind) -> Result<(), InputError> {
+            self.ops.borrow_mut().push(Op::SystemAction(action));
+            Ok(())
+        }
     }
 
     fn sample_displays() -> Vec<DisplayDescriptor> {
         vec![
-            DisplayDescriptor {
-                id: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-                is_primary: true,
-            },
-            DisplayDescriptor {
-                id: 1,
-                width: 2560,
-                height: 1440,
-                scale_factor: 1.5,
-                is_primary: false,
-            },
+            DisplayDescriptor::new(0, 1920, 1080, 1.0, true),
+            DisplayDescriptor::new(1, 2560, 1440, 1.5, false),
         ]
     }
 
@@ -1142,13 +1149,7 @@ mod tests {
         ));
 
         // Invalid DisplayDescriptor rejected during construction.
-        let bad_displays = vec![DisplayDescriptor {
-            id: 0,
-            width: 0,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        }];
+        let bad_displays = vec![DisplayDescriptor::new(0, 0, 1080, 1.0, true)];
         assert!(matches!(
             HostSession::new(HostPolicy::default(), bad_displays, make_disp(), 0),
             Err(SessionError::Validation(
@@ -1424,5 +1425,137 @@ mod tests {
                 reason: "operator busy".into()
             }
         );
+    }
+
+    #[test]
+    fn android_touch_events_pre_consent_rejection_system_actions_and_disconnect_cancel() {
+        let (mut host, ops) = make_session();
+        let mut controller = ControllerSession::new(ControllerPolicy::default(), 1_000).unwrap();
+
+        let hello = controller.build_negotiation();
+        let reply = host.handle_negotiation(&hello, 1_010).unwrap();
+        controller.handle_host_negotiation(&reply, 1_020).unwrap();
+
+        // Pre-consent rejection for both touch events and system actions on controller & host.
+        assert_eq!(
+            controller.build_touch_event(0, TouchPhase::Down, 0.5, 0.5, 0.8),
+            Err(SessionError::ConsentPending)
+        );
+        assert_eq!(
+            controller.build_system_action(SystemActionKind::Home),
+            Err(SessionError::ConsentPending)
+        );
+        let early_touch = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 0,
+            phase: TouchPhase::Down,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pressure: 0.7,
+        };
+        assert_eq!(
+            host.handle_control_message(&early_touch, 1_030),
+            Err(SessionError::ConsentPending)
+        );
+        let early_action = ControlMessage::SystemAction {
+            action: SystemActionKind::Back,
+        };
+        assert_eq!(
+            host.handle_control_message(&early_action, 1_040),
+            Err(SessionError::ConsentPending)
+        );
+        assert!(ops.borrow().is_empty());
+
+        // Approve consent and activate both peers.
+        host.approve_consent(1_050).unwrap();
+        controller
+            .handle_control_message(&ControlMessage::ConsentApproved, 1_060)
+            .unwrap();
+
+        // Invalid touch pressure rejected by ControllerSession builder.
+        assert!(matches!(
+            controller.build_touch_event(0, TouchPhase::Down, 0.5, 0.5, 1.5),
+            Err(SessionError::Validation(
+                ValidationError::InvalidPressure { .. }
+            ))
+        ));
+
+        // Unknown display rejected by HostSession.
+        let unknown_display_touch = ControlMessage::TouchEvent {
+            display_id: 42,
+            pointer_id: 0,
+            phase: TouchPhase::Down,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pressure: 0.5,
+        };
+        assert_eq!(
+            host.handle_control_message(&unknown_display_touch, 1_070),
+            Err(SessionError::UnknownDisplay(42))
+        );
+
+        // Switch active display to display 1 and build/dispatch multi-touch events.
+        let switch = controller.switch_display(1).unwrap();
+        assert_eq!(
+            host.handle_control_message(&switch, 1_080).unwrap(),
+            HostEvent::ActiveDisplayChanged { display_id: 1 }
+        );
+
+        let touch_down = controller
+            .build_touch_event(7, TouchPhase::Down, 0.5, 0.5, 0.85)
+            .unwrap();
+        assert_eq!(
+            host.handle_control_message(&touch_down, 1_090).unwrap(),
+            HostEvent::InputApplied
+        );
+        assert_eq!(host.dispatcher().active_touch_count(), 1);
+        assert!(host.dispatcher().has_pressed_state());
+
+        let touch_move = controller
+            .build_touch_event(7, TouchPhase::Move, 0.75, 0.25, 0.9)
+            .unwrap();
+        assert_eq!(
+            host.handle_control_message(&touch_move, 1_100).unwrap(),
+            HostEvent::InputApplied
+        );
+
+        // Android system actions: Home, Back, Recents, VolumeUp.
+        for (idx, action) in [
+            SystemActionKind::Home,
+            SystemActionKind::Back,
+            SystemActionKind::Recents,
+            SystemActionKind::VolumeUp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = controller.build_system_action(action).unwrap();
+            let ts = 1_110 + u64::try_from(idx).unwrap() * 10;
+            assert_eq!(
+                host.handle_control_message(&msg, ts).unwrap(),
+                HostEvent::InputApplied
+            );
+        }
+
+        // Revoking the session while pointer 7 is still down must emit TouchPhase::Cancel.
+        let closed = host.revoke("panel operator disconnected").unwrap();
+        assert_eq!(
+            closed,
+            HostEvent::Closed {
+                reason: "panel operator disconnected".into()
+            }
+        );
+        assert_eq!(host.dispatcher().active_touch_count(), 0);
+        assert!(!host.dispatcher().has_pressed_state());
+
+        let recorded = ops.borrow().clone();
+        assert!(recorded.contains(&Op::SystemAction(SystemActionKind::Home)));
+        assert!(recorded.contains(&Op::SystemAction(SystemActionKind::Back)));
+        assert!(recorded.contains(&Op::SystemAction(SystemActionKind::Recents)));
+        assert!(recorded.contains(&Op::SystemAction(SystemActionKind::VolumeUp)));
+        assert!(matches!(
+            recorded.last(),
+            Some(Op::Touch(1, 7, TouchPhase::Cancel, _, _))
+        ));
     }
 }

@@ -15,13 +15,7 @@
 //!     protocol_version: PROTOCOL_VERSION,
 //!     role: SessionRole::Host,
 //!     consent_mode: ConsentMode::ManualApproveOnly,
-//!     displays: vec![DisplayDescriptor {
-//!         id: 0,
-//!         width: 1920,
-//!         height: 1080,
-//!         scale_factor: 1.0,
-//!         is_primary: true,
-//!     }],
+//!     displays: vec![DisplayDescriptor::new(0, 1920, 1080, 1.0, true)],
 //!     supports_clipboard: true,
 //! };
 //! offer.validate()?;
@@ -41,6 +35,7 @@
 //! ```
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -69,6 +64,30 @@ pub const MAX_CLIPBOARD_BYTES: usize = 32 * 1024;
 
 /// Maximum UTF-8 byte length permitted for close or rejection reason strings.
 pub const MAX_REASON_BYTES: usize = 512;
+
+/// Maximum raw encoded video payload size accepted in an [`EncodedVideoFrame`] (512 KiB).
+pub const MAX_VIDEO_PACKET_BYTES: usize = 512 * 1024;
+
+/// Magic bytes identifying a binary-framed Telepane [`EncodedVideoFrame`].
+pub const VIDEO_FRAME_MAGIC: [u8; 4] = *b"TPVF";
+
+/// Current binary wire format version for [`encode_video_frame`] / [`decode_video_frame`].
+pub const VIDEO_FRAME_FORMAT_VERSION: u8 = 1;
+
+/// Fixed byte length of the compact binary header produced by [`encode_video_frame`].
+pub const VIDEO_FRAME_HEADER_LEN: usize = 40;
+
+/// Maximum total wire size of a binary-framed [`EncodedVideoFrame`] (header + payload).
+pub const MAX_WIRE_VIDEO_FRAME_BYTES: usize = VIDEO_FRAME_HEADER_LEN + MAX_VIDEO_PACKET_BYTES;
+
+/// Maximum UTF-8 byte length permitted for SDP strings and relayed control payloads (64 KiB).
+pub const MAX_SDP_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 byte length permitted for signaling identifiers (`panel_id`, `session_id`, `code`, `sdp_mid`).
+pub const MAX_SIGNALING_ID_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length permitted for an ICE candidate string.
+pub const MAX_ICE_CANDIDATE_BYTES: usize = 4096;
 
 /// Errors returned when validating Telepane protocol structures against safety bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -124,6 +143,32 @@ pub enum ValidationError {
         /// Name of the empty field.
         field: &'static str,
     },
+    /// Touch contact pressure was non-finite or outside `[0.0, 1.0]`.
+    #[error("invalid touch pressure {value} (must be finite and in [0.0, 1.0])")]
+    InvalidPressure {
+        /// String representation of the rejected pressure value.
+        value: String,
+    },
+    /// Encoded video frame reported zero width or height.
+    #[error("encoded video frame has invalid dimensions {width}x{height} (must be non-zero)")]
+    InvalidVideoDimensions {
+        /// Reported video frame width in pixels.
+        width: u32,
+        /// Reported video frame height in pixels.
+        height: u32,
+    },
+    /// Required binary payload field was empty.
+    #[error("`{field}` must not be empty")]
+    EmptyPayload {
+        /// Name of the empty payload field.
+        field: &'static str,
+    },
+    /// String field contained forbidden ASCII/Unicode control characters.
+    #[error("`{field}` must not contain control characters")]
+    ControlCharacters {
+        /// Name of the invalid field.
+        field: &'static str,
+    },
 }
 
 /// Peer role negotiated during session establishment.
@@ -146,7 +191,22 @@ pub enum ConsentMode {
     PasswordOrManual,
 }
 
-/// Geometry and DPI metadata for a single host display surface.
+/// Clockwise screen orientation reported by a host display or touch panel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayRotation {
+    /// Upright natural orientation (0 degrees).
+    #[default]
+    Deg0,
+    /// Rotated 90 degrees clockwise.
+    Deg90,
+    /// Rotated 180 degrees (inverted).
+    Deg180,
+    /// Rotated 270 degrees clockwise.
+    Deg270,
+}
+
+/// Geometry, DPI, and rotation metadata for a single host display surface.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DisplayDescriptor {
     /// Stable display identifier unique within a session.
@@ -159,9 +219,36 @@ pub struct DisplayDescriptor {
     pub scale_factor: f32,
     /// Whether this surface is the host's primary display.
     pub is_primary: bool,
+    /// Clockwise screen rotation (defaults to [`DisplayRotation::Deg0`] for backward compatibility).
+    #[serde(default)]
+    pub rotation: DisplayRotation,
 }
 
 impl DisplayDescriptor {
+    /// Creates a [`DisplayDescriptor`] with upright ([`DisplayRotation::Deg0`]) orientation.
+    pub const fn new(
+        id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        is_primary: bool,
+    ) -> Self {
+        Self {
+            id,
+            width,
+            height,
+            scale_factor,
+            is_primary,
+            rotation: DisplayRotation::Deg0,
+        }
+    }
+
+    /// Returns a copy of this descriptor with the given [`DisplayRotation`].
+    pub const fn with_rotation(mut self, rotation: DisplayRotation) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
     /// Validates display dimensions and DPI scale factor against protocol bounds.
     ///
     /// # Examples
@@ -169,13 +256,7 @@ impl DisplayDescriptor {
     /// ```
     /// use telepane_proto::DisplayDescriptor;
     ///
-    /// let valid = DisplayDescriptor {
-    ///     id: 0,
-    ///     width: 1920,
-    ///     height: 1080,
-    ///     scale_factor: 1.5,
-    ///     is_primary: true,
-    /// };
+    /// let valid = DisplayDescriptor::new(0, 1920, 1080, 1.5, true);
     /// assert!(valid.validate().is_ok());
     ///
     /// let zero_width = DisplayDescriptor { width: 0, ..valid };
@@ -316,6 +397,319 @@ pub enum KeyState {
     Up,
 }
 
+/// Lifecycle phase of a multi-touch pointer contact on touch-first hosts (such as Android panels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    /// Finger or stylus contacted the touch surface.
+    Down,
+    /// Active touch pointer moved across the surface.
+    Move,
+    /// Touch pointer lifted cleanly from the surface.
+    Up,
+    /// Touch pointer gesture was cancelled (for example, on disconnect cleanup).
+    Cancel,
+}
+
+/// High-level system or hardware navigation action for Android and conference-panel hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemActionKind {
+    /// Return to the home screen or launcher.
+    Home,
+    /// Trigger system back navigation.
+    Back,
+    /// Open recent applications overview.
+    Recents,
+    /// Toggle display power / sleep state.
+    PowerToggle,
+    /// Wake the display if sleeping without toggling off if awake.
+    WakeScreen,
+    /// Increase system volume.
+    VolumeUp,
+    /// Decrease system volume.
+    VolumeDown,
+    /// Toggle system audio mute.
+    VolumeMute,
+    /// Cycle or switch external display/HDMI input source on a conference panel.
+    SwitchInputSource,
+}
+
+/// Video codec used to encode an [`EncodedVideoFrame`] payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    /// Annex-B H.264 / AVC elementary bitstream.
+    H264,
+    /// VP8 compressed video frame.
+    Vp8,
+    /// Single JPEG compressed still/MJPEG frame.
+    Jpeg,
+}
+
+/// Bounded compressed video packet carrying display metadata and raw encoded bytes.
+///
+/// Implements a custom [`fmt::Debug`] that prints `payload_len` instead of dumping
+/// raw encoded frame bytes into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncodedVideoFrame {
+    /// Source display identifier on the host.
+    pub display_id: u32,
+    /// Monotonic frame sequence number.
+    pub sequence: u64,
+    /// Capture or encode timestamp in microseconds.
+    pub timestamp_us: u64,
+    /// Encoded frame width in pixels (must be non-zero).
+    pub width: u32,
+    /// Encoded frame height in pixels (must be non-zero).
+    pub height: u32,
+    /// Display orientation metadata associated with this frame.
+    pub rotation: DisplayRotation,
+    /// Codec format of `payload`.
+    pub codec: VideoCodec,
+    /// Whether this packet is an independently decodable keyframe (IDR / I-frame).
+    pub keyframe: bool,
+    /// Raw encoded video bitstream bytes (must be non-empty and `<= MAX_VIDEO_PACKET_BYTES`).
+    pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for EncodedVideoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncodedVideoFrame")
+            .field("display_id", &self.display_id)
+            .field("sequence", &self.sequence)
+            .field("timestamp_us", &self.timestamp_us)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rotation", &self.rotation)
+            .field("codec", &self.codec)
+            .field("keyframe", &self.keyframe)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl EncodedVideoFrame {
+    /// Validates video dimensions and payload bounds against [`MAX_VIDEO_PACKET_BYTES`].
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(ValidationError::InvalidVideoDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if self.payload.is_empty() {
+            return Err(ValidationError::EmptyPayload { field: "payload" });
+        }
+        if self.payload.len() > MAX_VIDEO_PACKET_BYTES {
+            return Err(ValidationError::PayloadTooLong {
+                field: "payload",
+                size: self.payload.len(),
+                max: MAX_VIDEO_PACKET_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// JSON signaling and relay envelope exchanged between touch panels, signaling servers,
+/// and remote assistance operators.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalingEnvelope {
+    /// Registers an Android conference tablet or host endpoint under `panel_id`.
+    RegisterHost {
+        /// Unique panel or host endpoint identifier.
+        panel_id: String,
+        /// Host capability and display negotiation payload.
+        negotiation: SessionNegotiation,
+    },
+    /// Requests to join an active host panel session as an operator controller.
+    JoinSession {
+        /// Target panel identifier to join.
+        panel_id: String,
+        /// Controller capability negotiation payload.
+        negotiation: SessionNegotiation,
+    },
+    /// WebRTC SDP offer carrying session media/DataChannel parameters.
+    SdpOffer {
+        /// Signaling session identifier.
+        session_id: String,
+        /// Raw SDP offer text (capped at [`MAX_SDP_BYTES`]).
+        sdp: String,
+    },
+    /// WebRTC SDP answer responding to an offer.
+    SdpAnswer {
+        /// Signaling session identifier.
+        session_id: String,
+        /// Raw SDP answer text (capped at [`MAX_SDP_BYTES`]).
+        sdp: String,
+    },
+    /// Trickle-ICE candidate exchange for WebRTC peer connectivity.
+    IceCandidate {
+        /// Signaling session identifier.
+        session_id: String,
+        /// ICE candidate attribute string (capped at [`MAX_ICE_CANDIDATE_BYTES`]).
+        candidate: String,
+        /// Optional media stream identification tag (`sdpMid`).
+        sdp_mid: Option<String>,
+        /// Optional zero-based media description index (`sdpMLineIndex`).
+        sdp_mline_index: Option<u16>,
+    },
+    /// Base64-encoded control frame relayed through a signaling server fallback.
+    RelayControlFrame {
+        /// Signaling session identifier.
+        session_id: String,
+        /// Base64-encoded framed control payload (capped at [`MAX_SDP_BYTES`]).
+        frame_b64: String,
+    },
+    /// Relayed encoded video frame envelope.
+    ///
+    /// For high-throughput media streaming without JSON encoding overhead, prefer
+    /// sending binary WebSocket frames via [`encode_video_frame`] and [`decode_video_frame`].
+    RelayVideoFrame {
+        /// Signaling session identifier.
+        session_id: String,
+        /// Validated encoded video packet.
+        frame: EncodedVideoFrame,
+    },
+    /// Signals clean or abnormal closure of a signaling session.
+    SessionClosed {
+        /// Signaling session identifier.
+        session_id: String,
+        /// Human-readable reason explaining closure (capped at [`MAX_REASON_BYTES`]).
+        reason: String,
+    },
+    /// Signaling channel liveness heartbeat carrying monotonic milliseconds.
+    Heartbeat {
+        /// Sender timestamp in milliseconds.
+        timestamp_ms: u64,
+    },
+    /// Structured signaling protocol error reported by a server or peer.
+    Error {
+        /// Stable machine-readable error code.
+        code: String,
+        /// Human-readable diagnostic message (capped at [`MAX_REASON_BYTES`]).
+        message: String,
+    },
+}
+
+fn validate_signaling_id(field: &'static str, value: &str) -> Result<(), ValidationError> {
+    if value.trim().is_empty() {
+        return Err(ValidationError::EmptyField { field });
+    }
+    if value.len() > MAX_SIGNALING_ID_BYTES {
+        return Err(ValidationError::PayloadTooLong {
+            field,
+            size: value.len(),
+            max: MAX_SIGNALING_ID_BYTES,
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ValidationError::ControlCharacters { field });
+    }
+    Ok(())
+}
+
+fn validate_single_line_text(
+    field: &'static str,
+    value: &str,
+    max: usize,
+) -> Result<(), ValidationError> {
+    if value.trim().is_empty() {
+        return Err(ValidationError::EmptyField { field });
+    }
+    if value.len() > max {
+        return Err(ValidationError::PayloadTooLong {
+            field,
+            size: value.len(),
+            max,
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ValidationError::ControlCharacters { field });
+    }
+    Ok(())
+}
+
+fn validate_sdp_text(sdp: &str) -> Result<(), ValidationError> {
+    if sdp.trim().is_empty() {
+        return Err(ValidationError::EmptyField { field: "sdp" });
+    }
+    if sdp.len() > MAX_SDP_BYTES {
+        return Err(ValidationError::PayloadTooLong {
+            field: "sdp",
+            size: sdp.len(),
+            max: MAX_SDP_BYTES,
+        });
+    }
+    // SDP lines are delimited by CRLF/LF; forbid NUL and all other control characters.
+    if sdp
+        .chars()
+        .any(|c| c.is_control() && c != '\r' && c != '\n')
+    {
+        return Err(ValidationError::ControlCharacters { field: "sdp" });
+    }
+    Ok(())
+}
+
+impl SignalingEnvelope {
+    /// Validates identifiers, byte length caps, control-character restrictions, and
+    /// nested protocol structures.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::RegisterHost {
+                panel_id,
+                negotiation,
+            }
+            | Self::JoinSession {
+                panel_id,
+                negotiation,
+            } => {
+                validate_signaling_id("panel_id", panel_id)?;
+                negotiation.validate()
+            }
+            Self::SdpOffer { session_id, sdp } | Self::SdpAnswer { session_id, sdp } => {
+                validate_signaling_id("session_id", session_id)?;
+                validate_sdp_text(sdp)
+            }
+            Self::IceCandidate {
+                session_id,
+                candidate,
+                sdp_mid,
+                sdp_mline_index: _,
+            } => {
+                validate_signaling_id("session_id", session_id)?;
+                validate_single_line_text("candidate", candidate, MAX_ICE_CANDIDATE_BYTES)?;
+                if let Some(mid) = sdp_mid {
+                    validate_signaling_id("sdp_mid", mid)?;
+                }
+                Ok(())
+            }
+            Self::RelayControlFrame {
+                session_id,
+                frame_b64,
+            } => {
+                validate_signaling_id("session_id", session_id)?;
+                validate_single_line_text("frame_b64", frame_b64, MAX_SDP_BYTES)
+            }
+            Self::RelayVideoFrame { session_id, frame } => {
+                validate_signaling_id("session_id", session_id)?;
+                frame.validate()
+            }
+            Self::SessionClosed { session_id, reason } => {
+                validate_signaling_id("session_id", session_id)?;
+                validate_single_line_text("reason", reason, MAX_REASON_BYTES)
+            }
+            Self::Heartbeat { .. } => Ok(()),
+            Self::Error { code, message } => {
+                validate_signaling_id("code", code)?;
+                validate_single_line_text("message", message, MAX_REASON_BYTES)
+            }
+        }
+    }
+}
+
 /// Control messages exchanged over a framed Telepane DataChannel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -391,6 +785,26 @@ pub enum ControlMessage {
         /// Echoed timestamp in milliseconds.
         timestamp_ms: u64,
     },
+    /// Emits a normalized multi-touch pointer contact event on `display_id`.
+    TouchEvent {
+        /// Target display identifier.
+        display_id: u32,
+        /// Stable pointer identifier for concurrent multi-touch tracking.
+        pointer_id: u32,
+        /// Touch contact lifecycle phase (`down`, `move`, `up`, `cancel`).
+        phase: TouchPhase,
+        /// Normalized horizontal coordinate (typically `[0.0, 1.0]`; must be finite).
+        x_norm: f64,
+        /// Normalized vertical coordinate (typically `[0.0, 1.0]`; must be finite).
+        y_norm: f64,
+        /// Normalized contact pressure in `[0.0, 1.0]` (must be finite).
+        pressure: f32,
+    },
+    /// Triggers a high-level system or hardware navigation action (e.g., Android Home/Back).
+    SystemAction {
+        /// System action to execute on the host.
+        action: SystemActionKind,
+    },
 }
 
 impl ControlMessage {
@@ -424,6 +838,25 @@ impl ControlMessage {
                 }
                 if !y_norm.is_finite() {
                     return Err(ValidationError::NonFiniteFloat { field: "y_norm" });
+                }
+                Ok(())
+            }
+            Self::TouchEvent {
+                x_norm,
+                y_norm,
+                pressure,
+                ..
+            } => {
+                if !x_norm.is_finite() {
+                    return Err(ValidationError::NonFiniteFloat { field: "x_norm" });
+                }
+                if !y_norm.is_finite() {
+                    return Err(ValidationError::NonFiniteFloat { field: "y_norm" });
+                }
+                if !pressure.is_finite() || !(0.0..=1.0).contains(pressure) {
+                    return Err(ValidationError::InvalidPressure {
+                        value: format!("{pressure}"),
+                    });
                 }
                 Ok(())
             }
@@ -474,15 +907,17 @@ impl ControlMessage {
             | Self::DisplaySwitch { .. }
             | Self::KeepAlive { .. }
             | Self::ConsentApproved
-            | Self::KeepAliveAck { .. } => Ok(()),
+            | Self::KeepAliveAck { .. }
+            | Self::SystemAction { .. } => Ok(()),
         }
     }
 }
 
-/// Errors returned by [`encode_frame`], [`decode_frame`], and [`decode_frame_prefix`].
+/// Errors returned by [`encode_frame`], [`decode_frame`], [`decode_frame_prefix`],
+/// [`encode_video_frame`], and [`decode_video_frame`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodecError {
-    /// Serialized or declared payload length exceeds [`MAX_FRAME_BYTES`].
+    /// Serialized or declared payload length exceeds the protocol frame limit.
     #[error("frame payload size {size} exceeds maximum {max} bytes")]
     FrameTooLarge {
         /// Actual or declared payload size in bytes.
@@ -490,8 +925,8 @@ pub enum CodecError {
         /// Maximum permitted payload size in bytes.
         max: usize,
     },
-    /// Buffer did not contain a full 4-byte frame length prefix.
-    #[error("truncated frame header: expected 4 bytes, got {got}")]
+    /// Buffer did not contain a complete frame header.
+    #[error("truncated frame header: got {got} byte(s)")]
     TruncatedHeader {
         /// Number of header bytes available.
         got: usize,
@@ -507,12 +942,15 @@ pub enum CodecError {
     /// Frame declared or encoded a zero-byte payload.
     #[error("empty frame payload is not allowed")]
     EmptyFrame,
-    /// Extra bytes remained after decoding a single frame via [`decode_frame`].
+    /// Extra bytes remained after decoding a single frame.
     #[error("trailing bytes after decoded frame: {remaining} byte(s)")]
     TrailingBytes {
         /// Count of unconsumed trailing bytes.
         remaining: usize,
     },
+    /// Binary video frame header contained invalid magic, version, codec, rotation, flags, or dimensions.
+    #[error("invalid video frame header: {0}")]
+    InvalidVideoHeader(String),
     /// JSON serialization failed.
     #[error("frame serialization failed: {0}")]
     Serialization(String),
@@ -609,19 +1047,208 @@ pub fn decode_frame<T: DeserializeOwned>(frame: &[u8]) -> Result<T, CodecError> 
     Ok(message)
 }
 
+fn encode_codec_byte(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::Vp8 => 1,
+        VideoCodec::Jpeg => 2,
+    }
+}
+
+fn decode_codec_byte(raw: u8) -> Result<VideoCodec, CodecError> {
+    match raw {
+        0 => Ok(VideoCodec::H264),
+        1 => Ok(VideoCodec::Vp8),
+        2 => Ok(VideoCodec::Jpeg),
+        other => Err(CodecError::InvalidVideoHeader(format!(
+            "unknown video codec tag {other}"
+        ))),
+    }
+}
+
+fn encode_rotation_byte(rotation: DisplayRotation) -> u8 {
+    match rotation {
+        DisplayRotation::Deg0 => 0,
+        DisplayRotation::Deg90 => 1,
+        DisplayRotation::Deg180 => 2,
+        DisplayRotation::Deg270 => 3,
+    }
+}
+
+fn decode_rotation_byte(raw: u8) -> Result<DisplayRotation, CodecError> {
+    match raw {
+        0 => Ok(DisplayRotation::Deg0),
+        1 => Ok(DisplayRotation::Deg90),
+        2 => Ok(DisplayRotation::Deg180),
+        3 => Ok(DisplayRotation::Deg270),
+        other => Err(CodecError::InvalidVideoHeader(format!(
+            "unknown display rotation tag {other}"
+        ))),
+    }
+}
+
+/// Encodes an [`EncodedVideoFrame`] into a compact 40-byte big-endian binary header
+/// followed by the raw encoded payload bytes (zero base64 overhead).
+///
+/// Wire layout (`VIDEO_FRAME_HEADER_LEN = 40` bytes + raw payload):
+/// - `[0..4]`   magic (`b"TPVF"`)
+/// - `[4]`      format version (`1`)
+/// - `[5]`      codec tag (`0=H264`, `1=Vp8`, `2=Jpeg`)
+/// - `[6]`      rotation tag (`0=Deg0`, `1=Deg90`, `2=Deg180`, `3=Deg270`)
+/// - `[7]`      flags (`0x01` = keyframe; upper bits reserved and must be `0`)
+/// - `[8..12]`  `display_id` (`u32` big-endian)
+/// - `[12..20]` `sequence` (`u64` big-endian)
+/// - `[20..28]` `timestamp_us` (`u64` big-endian)
+/// - `[28..32]` `width` (`u32` big-endian)
+/// - `[32..36]` `height` (`u32` big-endian)
+/// - `[36..40]` `payload_len` (`u32` big-endian)
+/// - `[40..]`   raw `payload` bytes
+pub fn encode_video_frame(frame: &EncodedVideoFrame) -> Result<Vec<u8>, CodecError> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(CodecError::InvalidVideoHeader(format!(
+            "video frame dimensions must be non-zero, got {}x{}",
+            frame.width, frame.height
+        )));
+    }
+    if frame.payload.is_empty() {
+        return Err(CodecError::EmptyFrame);
+    }
+    if frame.payload.len() > MAX_VIDEO_PACKET_BYTES {
+        return Err(CodecError::FrameTooLarge {
+            size: frame.payload.len(),
+            max: MAX_VIDEO_PACKET_BYTES,
+        });
+    }
+    let payload_len = match u32::try_from(frame.payload.len()) {
+        Ok(len) => len,
+        Err(_) => {
+            return Err(CodecError::FrameTooLarge {
+                size: frame.payload.len(),
+                max: MAX_VIDEO_PACKET_BYTES,
+            });
+        }
+    };
+
+    let mut out = Vec::with_capacity(VIDEO_FRAME_HEADER_LEN + frame.payload.len());
+    out.extend_from_slice(&VIDEO_FRAME_MAGIC);
+    out.push(VIDEO_FRAME_FORMAT_VERSION);
+    out.push(encode_codec_byte(frame.codec));
+    out.push(encode_rotation_byte(frame.rotation));
+    out.push(u8::from(frame.keyframe));
+    out.extend_from_slice(&frame.display_id.to_be_bytes());
+    out.extend_from_slice(&frame.sequence.to_be_bytes());
+    out.extend_from_slice(&frame.timestamp_us.to_be_bytes());
+    out.extend_from_slice(&frame.width.to_be_bytes());
+    out.extend_from_slice(&frame.height.to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(&frame.payload);
+    Ok(out)
+}
+
+/// Decodes a compact binary-framed [`EncodedVideoFrame`] produced by [`encode_video_frame`].
+///
+/// Enforces magic, version, codec/rotation/flag tags, non-zero dimensions,
+/// [`MAX_VIDEO_PACKET_BYTES`], and exact length matching (no truncation or trailing bytes).
+pub fn decode_video_frame(bytes: &[u8]) -> Result<EncodedVideoFrame, CodecError> {
+    if bytes.len() < VIDEO_FRAME_HEADER_LEN {
+        return Err(CodecError::TruncatedHeader { got: bytes.len() });
+    }
+    if bytes[0..4] != VIDEO_FRAME_MAGIC {
+        return Err(CodecError::InvalidVideoHeader(
+            "unexpected video frame magic bytes".into(),
+        ));
+    }
+    let version = bytes[4];
+    if version != VIDEO_FRAME_FORMAT_VERSION {
+        return Err(CodecError::InvalidVideoHeader(format!(
+            "unsupported video frame version {version}"
+        )));
+    }
+    let codec = decode_codec_byte(bytes[5])?;
+    let rotation = decode_rotation_byte(bytes[6])?;
+    let flags = bytes[7];
+    if (flags & !0x01) != 0 {
+        return Err(CodecError::InvalidVideoHeader(format!(
+            "unsupported reserved video frame flags 0x{flags:02x}"
+        )));
+    }
+    let keyframe = (flags & 0x01) != 0;
+
+    let read_u32 = |offset: usize| -> u32 {
+        let mut arr = [0_u8; 4];
+        arr.copy_from_slice(&bytes[offset..offset + 4]);
+        u32::from_be_bytes(arr)
+    };
+    let read_u64 = |offset: usize| -> u64 {
+        let mut arr = [0_u8; 8];
+        arr.copy_from_slice(&bytes[offset..offset + 8]);
+        u64::from_be_bytes(arr)
+    };
+
+    let display_id = read_u32(8);
+    let sequence = read_u64(12);
+    let timestamp_us = read_u64(20);
+    let width = read_u32(28);
+    let height = read_u32(32);
+    let raw_payload_len = read_u32(36);
+
+    if width == 0 || height == 0 {
+        return Err(CodecError::InvalidVideoHeader(format!(
+            "video frame dimensions must be non-zero, got {width}x{height}"
+        )));
+    }
+    let payload_len = match usize::try_from(raw_payload_len) {
+        Ok(len) => len,
+        Err(_) => {
+            return Err(CodecError::FrameTooLarge {
+                size: usize::MAX,
+                max: MAX_VIDEO_PACKET_BYTES,
+            });
+        }
+    };
+    if payload_len == 0 {
+        return Err(CodecError::EmptyFrame);
+    }
+    if payload_len > MAX_VIDEO_PACKET_BYTES {
+        return Err(CodecError::FrameTooLarge {
+            size: payload_len,
+            max: MAX_VIDEO_PACKET_BYTES,
+        });
+    }
+    let available = bytes.len() - VIDEO_FRAME_HEADER_LEN;
+    if available < payload_len {
+        return Err(CodecError::TruncatedPayload {
+            expected: payload_len,
+            got: available,
+        });
+    }
+    if available > payload_len {
+        return Err(CodecError::TrailingBytes {
+            remaining: available - payload_len,
+        });
+    }
+
+    let payload = bytes[VIDEO_FRAME_HEADER_LEN..VIDEO_FRAME_HEADER_LEN + payload_len].to_vec();
+    Ok(EncodedVideoFrame {
+        display_id,
+        sequence,
+        timestamp_us,
+        width,
+        height,
+        rotation,
+        codec,
+        keyframe,
+        payload,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     fn valid_display(id: u32) -> DisplayDescriptor {
-        DisplayDescriptor {
-            id,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: id == 0,
-        }
+        DisplayDescriptor::new(id, 1920, 1080, 1.0, id == 0)
     }
 
     #[test]
@@ -632,13 +1259,8 @@ mod tests {
             consent_mode: ConsentMode::ManualApproveOnly,
             displays: vec![
                 valid_display(0),
-                DisplayDescriptor {
-                    id: 1,
-                    width: 2560,
-                    height: 1440,
-                    scale_factor: 1.5,
-                    is_primary: false,
-                },
+                DisplayDescriptor::new(1, 2560, 1440, 1.5, false)
+                    .with_rotation(DisplayRotation::Deg90),
             ],
             supports_clipboard: true,
         };
@@ -697,6 +1319,20 @@ mod tests {
             },
             ControlMessage::KeepAliveAck {
                 timestamp_ms: 123_456_789,
+            },
+            ControlMessage::TouchEvent {
+                display_id: 0,
+                pointer_id: 1,
+                phase: TouchPhase::Down,
+                x_norm: 0.35,
+                y_norm: 0.65,
+                pressure: 0.8,
+            },
+            ControlMessage::SystemAction {
+                action: SystemActionKind::Home,
+            },
+            ControlMessage::SystemAction {
+                action: SystemActionKind::SwitchInputSource,
             },
         ];
 
@@ -1018,5 +1654,435 @@ mod tests {
         assert_eq!(m1, first);
         assert_eq!(m2, second);
         assert_eq!(used1 + used2, stream.len());
+    }
+
+    #[test]
+    fn display_descriptor_rotation_defaults_to_deg0_for_legacy_json() {
+        let legacy_json =
+            r#"{"id":0,"width":1920,"height":1080,"scale_factor":1.0,"is_primary":true}"#;
+        let decoded: DisplayDescriptor = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded, DisplayDescriptor::new(0, 1920, 1080, 1.0, true));
+        assert_eq!(decoded.rotation, DisplayRotation::Deg0);
+
+        for rotation in [
+            DisplayRotation::Deg0,
+            DisplayRotation::Deg90,
+            DisplayRotation::Deg180,
+            DisplayRotation::Deg270,
+        ] {
+            let desc = DisplayDescriptor::new(2, 1280, 800, 2.0, false).with_rotation(rotation);
+            let wire = serde_json::to_string(&desc).unwrap();
+            let round_tripped: DisplayDescriptor = serde_json::from_str(&wire).unwrap();
+            assert_eq!(round_tripped, desc);
+        }
+    }
+
+    #[test]
+    fn touch_event_and_system_action_validation_and_wire_tags() {
+        let valid_min = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 0,
+            phase: TouchPhase::Up,
+            x_norm: 0.0,
+            y_norm: 1.0,
+            pressure: 0.0,
+        };
+        assert!(valid_min.validate().is_ok());
+
+        let valid_max = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 3,
+            phase: TouchPhase::Move,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pressure: 1.0,
+        };
+        assert!(valid_max.validate().is_ok());
+
+        let bad_x = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 3,
+            phase: TouchPhase::Move,
+            x_norm: f64::NAN,
+            y_norm: 0.5,
+            pressure: 1.0,
+        };
+        assert_eq!(
+            bad_x.validate(),
+            Err(ValidationError::NonFiniteFloat { field: "x_norm" })
+        );
+
+        let bad_y = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 3,
+            phase: TouchPhase::Move,
+            x_norm: 0.5,
+            y_norm: f64::NEG_INFINITY,
+            pressure: 1.0,
+        };
+        assert_eq!(
+            bad_y.validate(),
+            Err(ValidationError::NonFiniteFloat { field: "y_norm" })
+        );
+
+        for bad_pressure in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad = ControlMessage::TouchEvent {
+                display_id: 0,
+                pointer_id: 3,
+                phase: TouchPhase::Move,
+                x_norm: 0.5,
+                y_norm: 0.5,
+                pressure: bad_pressure,
+            };
+            assert!(matches!(
+                bad.validate(),
+                Err(ValidationError::InvalidPressure { .. })
+            ));
+        }
+
+        let touch_json = serde_json::to_string(&ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 2,
+            phase: TouchPhase::Cancel,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            pressure: 0.5,
+        })
+        .unwrap();
+        assert!(touch_json.contains(r#""type":"touch_event""#));
+        assert!(touch_json.contains(r#""phase":"cancel""#));
+
+        for action in [
+            SystemActionKind::Home,
+            SystemActionKind::Back,
+            SystemActionKind::Recents,
+            SystemActionKind::PowerToggle,
+            SystemActionKind::WakeScreen,
+            SystemActionKind::VolumeUp,
+            SystemActionKind::VolumeDown,
+            SystemActionKind::VolumeMute,
+            SystemActionKind::SwitchInputSource,
+        ] {
+            let msg = ControlMessage::SystemAction { action };
+            msg.validate().unwrap();
+            let wire = encode_frame(&msg).unwrap();
+            let decoded: ControlMessage = decode_frame(&wire).unwrap();
+            assert_eq!(decoded, msg);
+        }
+        let home_json = serde_json::to_string(&ControlMessage::SystemAction {
+            action: SystemActionKind::Home,
+        })
+        .unwrap();
+        assert_eq!(home_json, r#"{"type":"system_action","action":"home"}"#);
+    }
+
+    #[test]
+    fn encoded_video_frame_binary_codec_validation_and_redacted_debug() {
+        let sample = EncodedVideoFrame {
+            display_id: 0,
+            sequence: 42,
+            timestamp_us: 1_234_567,
+            width: 1920,
+            height: 1080,
+            rotation: DisplayRotation::Deg270,
+            codec: VideoCodec::H264,
+            keyframe: true,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x28],
+        };
+        sample.validate().unwrap();
+
+        // Debug prints payload_len rather than raw bitstream bytes.
+        let dbg = format!("{sample:?}");
+        assert!(dbg.contains("payload_len: 8"));
+        assert!(!dbg.contains("103, 66"));
+
+        // Round-trip across all codecs, rotations, and keyframe flags.
+        for codec in [VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Jpeg] {
+            for rotation in [
+                DisplayRotation::Deg0,
+                DisplayRotation::Deg90,
+                DisplayRotation::Deg180,
+                DisplayRotation::Deg270,
+            ] {
+                for keyframe in [false, true] {
+                    let frame = EncodedVideoFrame {
+                        codec,
+                        rotation,
+                        keyframe,
+                        ..sample.clone()
+                    };
+                    let wire = encode_video_frame(&frame).unwrap();
+                    assert_eq!(wire.len(), VIDEO_FRAME_HEADER_LEN + frame.payload.len());
+                    let decoded = decode_video_frame(&wire).unwrap();
+                    assert_eq!(decoded, frame);
+                }
+            }
+        }
+
+        // Validation rejects zero dimensions, empty payload, and oversized payload.
+        let zero_dim = EncodedVideoFrame {
+            width: 0,
+            ..sample.clone()
+        };
+        assert_eq!(
+            zero_dim.validate(),
+            Err(ValidationError::InvalidVideoDimensions {
+                width: 0,
+                height: 1080,
+            })
+        );
+        assert!(matches!(
+            encode_video_frame(&zero_dim),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let empty_payload = EncodedVideoFrame {
+            payload: Vec::new(),
+            ..sample.clone()
+        };
+        assert_eq!(
+            empty_payload.validate(),
+            Err(ValidationError::EmptyPayload { field: "payload" })
+        );
+        assert_eq!(
+            encode_video_frame(&empty_payload),
+            Err(CodecError::EmptyFrame)
+        );
+
+        let max_ok = EncodedVideoFrame {
+            payload: vec![0xAB; MAX_VIDEO_PACKET_BYTES],
+            ..sample.clone()
+        };
+        assert!(max_ok.validate().is_ok());
+        assert_eq!(
+            encode_video_frame(&max_ok).unwrap().len(),
+            MAX_WIRE_VIDEO_FRAME_BYTES
+        );
+
+        let too_big = EncodedVideoFrame {
+            payload: vec![0xAB; MAX_VIDEO_PACKET_BYTES + 1],
+            ..sample.clone()
+        };
+        assert_eq!(
+            too_big.validate(),
+            Err(ValidationError::PayloadTooLong {
+                field: "payload",
+                size: MAX_VIDEO_PACKET_BYTES + 1,
+                max: MAX_VIDEO_PACKET_BYTES,
+            })
+        );
+        assert_eq!(
+            encode_video_frame(&too_big),
+            Err(CodecError::FrameTooLarge {
+                size: MAX_VIDEO_PACKET_BYTES + 1,
+                max: MAX_VIDEO_PACKET_BYTES,
+            })
+        );
+
+        // Decode error cases: truncated header, bad magic, bad version, bad codec/rotation/flags,
+        // oversized declared length, truncated payload, trailing bytes.
+        let valid_wire = encode_video_frame(&sample).unwrap();
+        assert_eq!(
+            decode_video_frame(&valid_wire[..10]),
+            Err(CodecError::TruncatedHeader { got: 10 })
+        );
+
+        let mut bad_magic = valid_wire.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            decode_video_frame(&bad_magic),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let mut bad_ver = valid_wire.clone();
+        bad_ver[4] = 99;
+        assert!(matches!(
+            decode_video_frame(&bad_ver),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let mut bad_codec = valid_wire.clone();
+        bad_codec[5] = 7;
+        assert!(matches!(
+            decode_video_frame(&bad_codec),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let mut bad_rot = valid_wire.clone();
+        bad_rot[6] = 9;
+        assert!(matches!(
+            decode_video_frame(&bad_rot),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let mut bad_flags = valid_wire.clone();
+        bad_flags[7] = 0x02;
+        assert!(matches!(
+            decode_video_frame(&bad_flags),
+            Err(CodecError::InvalidVideoHeader(_))
+        ));
+
+        let mut huge_len = valid_wire.clone();
+        let over = u32::try_from(MAX_VIDEO_PACKET_BYTES + 1).unwrap();
+        huge_len[36..40].copy_from_slice(&over.to_be_bytes());
+        assert_eq!(
+            decode_video_frame(&huge_len),
+            Err(CodecError::FrameTooLarge {
+                size: MAX_VIDEO_PACKET_BYTES + 1,
+                max: MAX_VIDEO_PACKET_BYTES,
+            })
+        );
+
+        assert_eq!(
+            decode_video_frame(&valid_wire[..valid_wire.len() - 1]),
+            Err(CodecError::TruncatedPayload {
+                expected: sample.payload.len(),
+                got: sample.payload.len() - 1,
+            })
+        );
+
+        let mut trailing = valid_wire;
+        trailing.push(0xFF);
+        assert_eq!(
+            decode_video_frame(&trailing),
+            Err(CodecError::TrailingBytes { remaining: 1 })
+        );
+    }
+
+    #[test]
+    fn signaling_envelope_round_trip_and_validation() {
+        let host_neg = SessionNegotiation {
+            protocol_version: PROTOCOL_VERSION,
+            role: SessionRole::Host,
+            consent_mode: ConsentMode::ManualApproveOnly,
+            displays: vec![valid_display(0)],
+            supports_clipboard: true,
+        };
+        let ctrl_neg = SessionNegotiation {
+            protocol_version: PROTOCOL_VERSION,
+            role: SessionRole::Controller,
+            consent_mode: ConsentMode::ManualApproveOnly,
+            displays: Vec::new(),
+            supports_clipboard: true,
+        };
+        let video = EncodedVideoFrame {
+            display_id: 0,
+            sequence: 1,
+            timestamp_us: 16_666,
+            width: 1280,
+            height: 800,
+            rotation: DisplayRotation::Deg0,
+            codec: VideoCodec::Jpeg,
+            keyframe: true,
+            payload: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+
+        let envelopes = [
+            SignalingEnvelope::RegisterHost {
+                panel_id: "panel-room-a".into(),
+                negotiation: host_neg,
+            },
+            SignalingEnvelope::JoinSession {
+                panel_id: "panel-room-a".into(),
+                negotiation: ctrl_neg,
+            },
+            SignalingEnvelope::SdpOffer {
+                session_id: "sess-001".into(),
+                sdp: "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=telepane\r\nt=0 0\r\n".into(),
+            },
+            SignalingEnvelope::SdpAnswer {
+                session_id: "sess-001".into(),
+                sdp: "v=0\r\no=- 2 2 IN IP4 198.51.100.20\r\ns=telepane\r\nt=0 0\r\n".into(),
+            },
+            SignalingEnvelope::IceCandidate {
+                session_id: "sess-001".into(),
+                candidate: "candidate:1 1 UDP 2122252543 192.0.2.10 54321 typ host".into(),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: Some(0),
+            },
+            SignalingEnvelope::RelayControlFrame {
+                session_id: "sess-001".into(),
+                frame_b64: "AAAAD3sidHlwZSI6ImtlZXAifQ==".into(),
+            },
+            SignalingEnvelope::RelayVideoFrame {
+                session_id: "sess-001".into(),
+                frame: video,
+            },
+            SignalingEnvelope::SessionClosed {
+                session_id: "sess-001".into(),
+                reason: "operator disconnected".into(),
+            },
+            SignalingEnvelope::Heartbeat {
+                timestamp_ms: 9_876_543,
+            },
+            SignalingEnvelope::Error {
+                code: "PANEL_OFFLINE".into(),
+                message: "target conference panel is not connected".into(),
+            },
+        ];
+
+        for env in &envelopes {
+            env.validate().unwrap();
+            let json = serde_json::to_string(env).unwrap();
+            let decoded: SignalingEnvelope = serde_json::from_str(&json).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(&decoded, env);
+        }
+
+        // Reject empty IDs.
+        let empty_id = SignalingEnvelope::SessionClosed {
+            session_id: "   ".into(),
+            reason: "closed".into(),
+        };
+        assert_eq!(
+            empty_id.validate(),
+            Err(ValidationError::EmptyField {
+                field: "session_id"
+            })
+        );
+
+        // Reject oversized SDP (> MAX_SDP_BYTES).
+        let huge_sdp = SignalingEnvelope::SdpOffer {
+            session_id: "sess-001".into(),
+            sdp: "a".repeat(MAX_SDP_BYTES + 1),
+        };
+        assert_eq!(
+            huge_sdp.validate(),
+            Err(ValidationError::PayloadTooLong {
+                field: "sdp",
+                size: MAX_SDP_BYTES + 1,
+                max: MAX_SDP_BYTES,
+            })
+        );
+
+        // Reject NUL/control characters in SDP and IDs (while CRLF in SDP is accepted above).
+        let nul_sdp = SignalingEnvelope::SdpAnswer {
+            session_id: "sess-001".into(),
+            sdp: "v=0\0bad".into(),
+        };
+        assert_eq!(
+            nul_sdp.validate(),
+            Err(ValidationError::ControlCharacters { field: "sdp" })
+        );
+
+        let ctrl_id = SignalingEnvelope::Error {
+            code: "BAD\nCODE".into(),
+            message: "msg".into(),
+        };
+        assert_eq!(
+            ctrl_id.validate(),
+            Err(ValidationError::ControlCharacters { field: "code" })
+        );
+
+        let ctrl_cand = SignalingEnvelope::IceCandidate {
+            session_id: "sess-001".into(),
+            candidate: "candidate:1\r\ninjected".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+        };
+        assert_eq!(
+            ctrl_cand.validate(),
+            Err(ValidationError::ControlCharacters { field: "candidate" })
+        );
     }
 }

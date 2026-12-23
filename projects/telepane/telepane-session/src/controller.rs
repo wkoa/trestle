@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use telepane_proto::{
     ConsentMode, ControlMessage, DisplayDescriptor, SessionNegotiation, SessionRole,
-    MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION,
+    SystemActionKind, TouchPhase, MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::{ClipboardGuard, SessionError, DEFAULT_CONSENT_TIMEOUT_MS};
@@ -134,13 +134,7 @@ pub enum ControllerEvent {
 ///     protocol_version: PROTOCOL_VERSION,
 ///     role: SessionRole::Host,
 ///     consent_mode: ConsentMode::ManualApproveOnly,
-///     displays: vec![DisplayDescriptor {
-///         id: 0,
-///         width: 1920,
-///         height: 1080,
-///         scale_factor: 1.0,
-///         is_primary: true,
-///     }],
+///     displays: vec![DisplayDescriptor::new(0, 1920, 1080, 1.0, true)],
 ///     supports_clipboard: true,
 /// };
 /// controller.handle_host_negotiation(&host_reply, 1_010)?;
@@ -370,6 +364,8 @@ impl ControllerSession {
             | ControlMessage::PointerScroll { .. }
             | ControlMessage::KeyEvent { .. }
             | ControlMessage::TextSequence { .. }
+            | ControlMessage::TouchEvent { .. }
+            | ControlMessage::SystemAction { .. }
             | ControlMessage::DisplaySwitch { .. } => Ok(ControllerEvent::Ignored),
             ControlMessage::SessionClose { reason } => {
                 self.phase = ControllerPhase::Closed {
@@ -420,7 +416,8 @@ impl ControllerSession {
                 }
                 self.active_display_id = Some(*display_id);
             }
-            ControlMessage::PointerMove { display_id, .. } => {
+            ControlMessage::PointerMove { display_id, .. }
+            | ControlMessage::TouchEvent { display_id, .. } => {
                 if !self.displays.iter().any(|d| d.id == *display_id) {
                     return Err(SessionError::UnknownDisplay(*display_id));
                 }
@@ -449,10 +446,65 @@ impl ControllerSession {
             | ControlMessage::PointerScroll { .. }
             | ControlMessage::KeyEvent { .. }
             | ControlMessage::TextSequence { .. }
+            | ControlMessage::SystemAction { .. }
             | ControlMessage::KeepAlive { .. }
             | ControlMessage::SessionClose { .. } => {}
         }
 
+        Ok(message)
+    }
+
+    fn ensure_active_phase(&self) -> Result<(), SessionError> {
+        match &self.phase {
+            ControllerPhase::AwaitingHostNegotiation => Err(SessionError::InvalidState(
+                "cannot build control messages before host negotiation".into(),
+            )),
+            ControllerPhase::AwaitingConsent => Err(SessionError::ConsentPending),
+            ControllerPhase::Closed { reason } => Err(SessionError::SessionClosed(reason.clone())),
+            ControllerPhase::Active => Ok(()),
+        }
+    }
+
+    /// Builds and validates a [`ControlMessage::TouchEvent`] targeting the currently
+    /// active negotiated display.
+    ///
+    /// Requires [`ControllerPhase::Active`] and enforces [`ControlMessage::validate`].
+    pub fn build_touch_event(
+        &self,
+        pointer_id: u32,
+        phase: TouchPhase,
+        x_norm: f64,
+        y_norm: f64,
+        pressure: f32,
+    ) -> Result<ControlMessage, SessionError> {
+        self.ensure_active_phase()?;
+        let Some(display_id) = self.active_display_id else {
+            return Err(SessionError::InvalidState(
+                "no active display negotiated for touch event".into(),
+            ));
+        };
+        let message = ControlMessage::TouchEvent {
+            display_id,
+            pointer_id,
+            phase,
+            x_norm,
+            y_norm,
+            pressure,
+        };
+        message.validate()?;
+        Ok(message)
+    }
+
+    /// Builds and validates a [`ControlMessage::SystemAction`] for touch-first / Android hosts.
+    ///
+    /// Requires [`ControllerPhase::Active`] and enforces [`ControlMessage::validate`].
+    pub fn build_system_action(
+        &self,
+        action: SystemActionKind,
+    ) -> Result<ControlMessage, SessionError> {
+        self.ensure_active_phase()?;
+        let message = ControlMessage::SystemAction { action };
+        message.validate()?;
         Ok(message)
     }
 

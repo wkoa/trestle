@@ -41,13 +41,7 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut dispatcher = SafeInputDispatcher::new(AlwaysUserDesktop, NoopInjector);
-//! let display = DisplayDescriptor {
-//!     id: 0,
-//!     width: 1920,
-//!     height: 1080,
-//!     scale_factor: 1.0,
-//!     is_primary: true,
-//! };
+//! let display = DisplayDescriptor::new(0, 1920, 1080, 1.0, true);
 //! let point = dispatcher.dispatch_pointer_move(&display, 0.5, 0.5)?;
 //! assert_eq!((point.x, point.y), (960, 540));
 //! dispatcher.dispatch_key(0x2A, KeyMode::ScancodeMap, KeyState::Down, true)?;
@@ -58,11 +52,13 @@
 //! # }
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use telepane_proto::{ButtonState, ControlMessage, DesktopContext, DisplayDescriptor};
-use telepane_proto::{KeyMode, KeyState, MouseButton};
+use telepane_proto::{
+    ButtonState, ControlMessage, DesktopContext, DisplayDescriptor, KeyMode, KeyState, MouseButton,
+    SystemActionKind, TouchPhase,
+};
 use thiserror::Error;
 
 /// Maximum number of distinct keys and modifiers tracked as held simultaneously.
@@ -70,6 +66,11 @@ use thiserror::Error;
 /// Prevents unbounded memory growth if a buggy or malicious controller floods
 /// distinct key-down events without corresponding key-up releases.
 pub const MAX_CONCURRENT_PRESSED_KEYS: usize = 256;
+
+/// Maximum number of distinct touch pointers tracked as active simultaneously.
+///
+/// Prevents unbounded state growth from synthetic or malformed multi-touch floods.
+pub const MAX_CONCURRENT_TOUCH_POINTERS: usize = 16;
 
 /// Clamped absolute pixel coordinates on a target display surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,12 +101,12 @@ pub enum InputError {
     /// Pointer coordinate or scroll delta was NaN or infinite.
     #[error("input coordinates must be finite")]
     NonFiniteCoordinate,
-    /// Pointer move targeted a different display ID than the supplied descriptor.
-    #[error("pointer move targeted display {got}, but active display descriptor is {expected}")]
+    /// Pointer or touch event targeted a different display ID than the supplied descriptor.
+    #[error("input event targeted display {got}, but active display descriptor is {expected}")]
     DisplayMismatch {
         /// Identifier of the supplied active display descriptor.
         expected: u32,
-        /// Display identifier requested by the incoming pointer move.
+        /// Display identifier requested by the incoming event.
         got: u32,
     },
     /// Concurrently held keys exceeded [`MAX_CONCURRENT_PRESSED_KEYS`].
@@ -114,6 +115,15 @@ pub enum InputError {
         /// Configured cap on concurrently held keys.
         max: usize,
     },
+    /// Concurrently active touch pointers exceeded [`MAX_CONCURRENT_TOUCH_POINTERS`].
+    #[error("too many concurrently active touch pointers (maximum {max})")]
+    TooManyTouchPointers {
+        /// Configured cap on concurrently active touch pointers.
+        max: usize,
+    },
+    /// Touch contact pressure was non-finite or outside `[0.0, 1.0]`.
+    #[error("invalid touch pressure: {0}")]
+    InvalidPressure(String),
     /// Catch-all backend-specific injection failure.
     #[error("input injection backend error: {0}")]
     Backend(String),
@@ -152,6 +162,28 @@ pub trait InputInjector {
 
     /// Releases all modifier keys on the host OS to recover from abrupt disconnects.
     fn release_all_modifiers(&mut self) -> Result<(), InputError>;
+
+    /// Emits a multi-touch contact event at absolute pixel coordinates `(x, y)` on `display_id`.
+    ///
+    /// Desktop-only injectors that do not support touch events may keep this default no-op.
+    fn inject_touch(
+        &mut self,
+        _display_id: u32,
+        _pointer_id: u32,
+        _phase: TouchPhase,
+        _x: u32,
+        _y: u32,
+        _pressure: f32,
+    ) -> Result<(), InputError> {
+        Ok(())
+    }
+
+    /// Triggers a high-level system or hardware navigation action (such as Android Home/Back).
+    ///
+    /// Desktop-only injectors may keep this default no-op.
+    fn inject_system_action(&mut self, _action: SystemActionKind) -> Result<(), InputError> {
+        Ok(())
+    }
 }
 
 /// Clamps normalized coordinates `[0.0, 1.0]` into display pixel bounds `[0, width - 1]`
@@ -199,14 +231,16 @@ pub fn clamp_normalized_point(
 }
 
 /// Safe input coordinator that enforces desktop context switching before every
-/// injection call, clamps pointer coordinates, caps held key state, and releases
-/// tracked held inputs on disconnect with partial-failure recovery.
+/// injection call, clamps pointer and touch coordinates, caps held key and touch
+/// state, and releases or cancels tracked held inputs on disconnect with
+/// partial-failure recovery.
 pub struct SafeInputDispatcher<G, I> {
     guard: G,
     injector: I,
     pressed_keys: BTreeSet<(u32, KeyMode)>,
     pressed_modifiers: BTreeSet<(u32, KeyMode)>,
     pressed_buttons: BTreeSet<MouseButton>,
+    active_touches: BTreeMap<u32, (u32, u32, u32)>,
     last_context: Option<DesktopContext>,
 }
 
@@ -216,6 +250,7 @@ impl<G, I> fmt::Debug for SafeInputDispatcher<G, I> {
             .field("pressed_key_count", &self.pressed_keys.len())
             .field("pressed_modifier_count", &self.pressed_modifiers.len())
             .field("pressed_button_count", &self.pressed_buttons.len())
+            .field("active_touch_count", &self.active_touches.len())
             .field("last_context", &self.last_context)
             .finish_non_exhaustive()
     }
@@ -234,6 +269,7 @@ where
             pressed_keys: BTreeSet::new(),
             pressed_modifiers: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
+            active_touches: BTreeMap::new(),
             last_context: None,
         }
     }
@@ -258,11 +294,17 @@ where
         self.pressed_buttons.len()
     }
 
-    /// Returns `true` if any key, modifier, or mouse button is currently tracked as held.
+    /// Number of active multi-touch pointers currently tracked as down.
+    pub fn active_touch_count(&self) -> usize {
+        self.active_touches.len()
+    }
+
+    /// Returns `true` if any key, modifier, mouse button, or touch pointer is currently tracked as active.
     pub fn has_pressed_state(&self) -> bool {
         !self.pressed_keys.is_empty()
             || !self.pressed_modifiers.is_empty()
             || !self.pressed_buttons.is_empty()
+            || !self.active_touches.is_empty()
     }
 
     /// Borrows the underlying desktop context guard.
@@ -385,11 +427,57 @@ where
         self.injector.inject_text_sequence(text)
     }
 
+    /// Validates pressure and coordinates, enforces [`MAX_CONCURRENT_TOUCH_POINTERS`],
+    /// ensures the active desktop, injects a touch event, and updates active touch tracking.
+    pub fn dispatch_touch(
+        &mut self,
+        display: &DisplayDescriptor,
+        pointer_id: u32,
+        phase: TouchPhase,
+        x_norm: f64,
+        y_norm: f64,
+        pressure: f32,
+    ) -> Result<DisplayPoint, InputError> {
+        if !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
+            return Err(InputError::InvalidPressure(format!(
+                "{pressure} (must be finite and in [0.0, 1.0])"
+            )));
+        }
+        let point = clamp_normalized_point(x_norm, y_norm, display.width, display.height)?;
+        if matches!(phase, TouchPhase::Down | TouchPhase::Move)
+            && !self.active_touches.contains_key(&pointer_id)
+            && self.active_touches.len() >= MAX_CONCURRENT_TOUCH_POINTERS
+        {
+            return Err(InputError::TooManyTouchPointers {
+                max: MAX_CONCURRENT_TOUCH_POINTERS,
+            });
+        }
+        self.prepare_desktop()?;
+        self.injector
+            .inject_touch(display.id, pointer_id, phase, point.x, point.y, pressure)?;
+        match phase {
+            TouchPhase::Down | TouchPhase::Move => {
+                self.active_touches
+                    .insert(pointer_id, (display.id, point.x, point.y));
+            }
+            TouchPhase::Up | TouchPhase::Cancel => {
+                self.active_touches.remove(&pointer_id);
+            }
+        }
+        Ok(point)
+    }
+
+    /// Ensures the active desktop and triggers a high-level system or hardware action.
+    pub fn dispatch_system_action(&mut self, action: SystemActionKind) -> Result<(), InputError> {
+        self.prepare_desktop()?;
+        self.injector.inject_system_action(action)
+    }
+
     /// Routes a protocol [`ControlMessage`] through the desktop-guarded dispatcher.
     ///
     /// Returns [`InputError::DisplayMismatch`] if a [`ControlMessage::PointerMove`]
-    /// targets a display ID different from `active_display.id`, preventing silent
-    /// clamping against another monitor's resolution.
+    /// or [`ControlMessage::TouchEvent`] targets a display ID different from
+    /// `active_display.id`, preventing silent clamping against another monitor's resolution.
     pub fn dispatch_control_message(
         &mut self,
         message: &ControlMessage,
@@ -423,6 +511,31 @@ where
                 is_modifier,
             } => self.dispatch_key(*code, *mode, *state, *is_modifier),
             ControlMessage::TextSequence { text } => self.dispatch_text_sequence(text),
+            ControlMessage::TouchEvent {
+                display_id,
+                pointer_id,
+                phase,
+                x_norm,
+                y_norm,
+                pressure,
+            } => {
+                if *display_id != active_display.id {
+                    return Err(InputError::DisplayMismatch {
+                        expected: active_display.id,
+                        got: *display_id,
+                    });
+                }
+                self.dispatch_touch(
+                    active_display,
+                    *pointer_id,
+                    *phase,
+                    *x_norm,
+                    *y_norm,
+                    *pressure,
+                )?;
+                Ok(())
+            }
+            ControlMessage::SystemAction { action } => self.dispatch_system_action(*action),
             ControlMessage::SessionClose { .. } => self.on_disconnect(),
             ControlMessage::ClipboardText { .. }
             | ControlMessage::DisplaySwitch { .. }
@@ -433,12 +546,13 @@ where
         }
     }
 
-    /// Releases all tracked keys, mouse buttons, and modifiers when a session ends.
+    /// Releases all tracked keys, mouse buttons, modifiers, and active touch pointers
+    /// when a session ends.
     ///
-    /// Each tracked item is removed only after its corresponding OS release succeeds.
-    /// If the host desktop transiently rejects one or more releases, `on_disconnect()`
-    /// returns the first error while keeping failed items tracked so retrying
-    /// `on_disconnect()` finishes cleanup accurately.
+    /// Each tracked item is removed only after its corresponding OS release or
+    /// [`TouchPhase::Cancel`] call succeeds. If the host transiently rejects one or
+    /// more releases, `on_disconnect()` returns the first error while keeping failed
+    /// items tracked so retrying `on_disconnect()` finishes cleanup accurately.
     pub fn on_disconnect(&mut self) -> Result<(), InputError> {
         if !self.has_pressed_state() {
             return Ok(());
@@ -483,6 +597,25 @@ where
             }
         }
 
+        let stuck_touches: Vec<(u32, (u32, u32, u32))> = self
+            .active_touches
+            .iter()
+            .map(|(&pointer_id, &coords)| (pointer_id, coords))
+            .collect();
+        for (pointer_id, (display_id, x, y)) in stuck_touches {
+            match self
+                .injector
+                .inject_touch(display_id, pointer_id, TouchPhase::Cancel, x, y, 0.0)
+            {
+                Ok(()) => {
+                    self.active_touches.remove(&pointer_id);
+                }
+                Err(err) => {
+                    first_err = first_err.or(Some(err));
+                }
+            }
+        }
+
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -500,12 +633,24 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum EventRecord {
         EnsureDesktop(DesktopContext),
-        PointerMove { display_id: u32, x: u32, y: u32 },
+        PointerMove {
+            display_id: u32,
+            x: u32,
+            y: u32,
+        },
         PointerButton(MouseButton, ButtonState),
         PointerScroll,
         Key(u32, KeyMode, KeyState),
         TextSequence(String),
         ReleaseAllModifiers,
+        Touch {
+            display_id: u32,
+            pointer_id: u32,
+            phase: TouchPhase,
+            x: u32,
+            y: u32,
+        },
+        SystemAction(SystemActionKind),
     }
 
     type EventLog = Rc<RefCell<Vec<EventRecord>>>;
@@ -535,6 +680,7 @@ mod tests {
         fail_key_up: BTreeSet<u32>,
         fail_button_release: BTreeSet<MouseButton>,
         fail_release_modifiers: bool,
+        fail_touch_cancel: BTreeSet<u32>,
     }
 
     struct MockInjector {
@@ -615,6 +761,43 @@ mod tests {
             self.log.borrow_mut().push(ev);
             Ok(())
         }
+
+        fn inject_touch(
+            &mut self,
+            display_id: u32,
+            pointer_id: u32,
+            phase: TouchPhase,
+            x: u32,
+            y: u32,
+            _pressure: f32,
+        ) -> Result<(), InputError> {
+            if phase == TouchPhase::Cancel
+                && self
+                    .faults
+                    .borrow_mut()
+                    .fail_touch_cancel
+                    .remove(&pointer_id)
+            {
+                return Err(InputError::Backend(format!(
+                    "transient touch cancel failure for pointer {pointer_id}"
+                )));
+            }
+            self.log.borrow_mut().push(EventRecord::Touch {
+                display_id,
+                pointer_id,
+                phase,
+                x,
+                y,
+            });
+            Ok(())
+        }
+
+        fn inject_system_action(&mut self, action: SystemActionKind) -> Result<(), InputError> {
+            self.log
+                .borrow_mut()
+                .push(EventRecord::SystemAction(action));
+            Ok(())
+        }
     }
 
     fn make_dispatcher_with_faults(
@@ -646,13 +829,7 @@ mod tests {
     }
 
     fn sample_display() -> DisplayDescriptor {
-        DisplayDescriptor {
-            id: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        }
+        DisplayDescriptor::new(0, 1920, 1080, 1.0, true)
     }
 
     #[test]
@@ -924,5 +1101,197 @@ mod tests {
             }
         );
         assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn touch_dispatch_validates_pressure_bounds_pointer_cap_and_system_actions() {
+        let (mut dispatcher, log) = make_dispatcher(DesktopContext::UserDesktop);
+        let display = sample_display();
+
+        // Reject invalid pressures before calling desktop guard or injector.
+        for bad_pressure in [-0.1_f32, 1.1, f32::NAN, f32::INFINITY] {
+            let err = dispatcher
+                .dispatch_touch(&display, 0, TouchPhase::Down, 0.5, 0.5, bad_pressure)
+                .unwrap_err();
+            assert!(matches!(err, InputError::InvalidPressure(_)));
+        }
+        assert!(log.borrow().is_empty());
+
+        // Cross-display TouchEvent mismatch rejected before touching guard/injector.
+        let mismatch = ControlMessage::TouchEvent {
+            display_id: 3,
+            pointer_id: 0,
+            phase: TouchPhase::Down,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pressure: 0.5,
+        };
+        assert_eq!(
+            dispatcher
+                .dispatch_control_message(&mismatch, &display)
+                .unwrap_err(),
+            InputError::DisplayMismatch {
+                expected: 0,
+                got: 3,
+            }
+        );
+        assert!(log.borrow().is_empty());
+
+        // Valid touch lifecycle + system action ensure desktop context first.
+        let down_pt = dispatcher
+            .dispatch_touch(&display, 1, TouchPhase::Down, 0.5, 0.5, 0.8)
+            .unwrap();
+        assert_eq!(down_pt, DisplayPoint { x: 960, y: 540 });
+        assert_eq!(dispatcher.active_touch_count(), 1);
+        assert!(dispatcher.has_pressed_state());
+
+        let move_msg = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 1,
+            phase: TouchPhase::Move,
+            x_norm: 1.0,
+            y_norm: 0.0,
+            pressure: 0.9,
+        };
+        dispatcher
+            .dispatch_control_message(&move_msg, &display)
+            .unwrap();
+        assert_eq!(dispatcher.active_touch_count(), 1);
+
+        let home = ControlMessage::SystemAction {
+            action: SystemActionKind::Home,
+        };
+        dispatcher
+            .dispatch_control_message(&home, &display)
+            .unwrap();
+
+        let up_msg = ControlMessage::TouchEvent {
+            display_id: 0,
+            pointer_id: 1,
+            phase: TouchPhase::Up,
+            x_norm: 1.0,
+            y_norm: 0.0,
+            pressure: 0.0,
+        };
+        dispatcher
+            .dispatch_control_message(&up_msg, &display)
+            .unwrap();
+        assert_eq!(dispatcher.active_touch_count(), 0);
+        assert!(!dispatcher.has_pressed_state());
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::Touch {
+                    display_id: 0,
+                    pointer_id: 1,
+                    phase: TouchPhase::Down,
+                    x: 960,
+                    y: 540,
+                },
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::Touch {
+                    display_id: 0,
+                    pointer_id: 1,
+                    phase: TouchPhase::Move,
+                    x: 1919,
+                    y: 0,
+                },
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::SystemAction(SystemActionKind::Home),
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::Touch {
+                    display_id: 0,
+                    pointer_id: 1,
+                    phase: TouchPhase::Up,
+                    x: 1919,
+                    y: 0,
+                },
+            ]
+        );
+
+        // Enforce MAX_CONCURRENT_TOUCH_POINTERS cap.
+        for ptr in 0..u32::try_from(MAX_CONCURRENT_TOUCH_POINTERS).unwrap() {
+            dispatcher
+                .dispatch_touch(&display, ptr, TouchPhase::Down, 0.25, 0.25, 0.7)
+                .unwrap();
+        }
+        assert_eq!(
+            dispatcher.active_touch_count(),
+            MAX_CONCURRENT_TOUCH_POINTERS
+        );
+
+        // Moving an already active pointer stays within the cap.
+        dispatcher
+            .dispatch_touch(&display, 0, TouchPhase::Move, 0.75, 0.75, 0.7)
+            .unwrap();
+
+        // A new pointer beyond MAX_CONCURRENT_TOUCH_POINTERS is rejected before guard/injector.
+        log.borrow_mut().clear();
+        let cap_err = dispatcher
+            .dispatch_touch(&display, 99, TouchPhase::Down, 0.5, 0.5, 0.5)
+            .unwrap_err();
+        assert_eq!(
+            cap_err,
+            InputError::TooManyTouchPointers {
+                max: MAX_CONCURRENT_TOUCH_POINTERS,
+            }
+        );
+        assert!(log.borrow().is_empty());
+
+        // Lifting one pointer opens a slot.
+        dispatcher
+            .dispatch_touch(&display, 0, TouchPhase::Up, 0.75, 0.75, 0.0)
+            .unwrap();
+        dispatcher
+            .dispatch_touch(&display, 99, TouchPhase::Down, 0.5, 0.5, 0.5)
+            .unwrap();
+    }
+
+    #[test]
+    fn on_disconnect_cancels_active_touches_and_retains_failed_cancels_for_retry() {
+        let (mut dispatcher, log, faults) =
+            make_dispatcher_with_faults(DesktopContext::UserDesktop);
+        let display = sample_display();
+
+        dispatcher
+            .dispatch_touch(&display, 2, TouchPhase::Down, 0.25, 0.5, 0.8)
+            .unwrap();
+        dispatcher
+            .dispatch_touch(&display, 5, TouchPhase::Down, 0.75, 0.25, 0.9)
+            .unwrap();
+        assert_eq!(dispatcher.active_touch_count(), 2);
+        assert!(dispatcher.has_pressed_state());
+
+        faults.borrow_mut().fail_touch_cancel.insert(5);
+        log.borrow_mut().clear();
+
+        // First disconnect cancels pointer 2, fails on pointer 5 and retains it.
+        let first = dispatcher.on_disconnect();
+        assert!(matches!(first, Err(InputError::Backend(_))));
+        assert_eq!(dispatcher.active_touch_count(), 1);
+        assert!(dispatcher.has_pressed_state());
+
+        // Retry cancels only pointer 5 at its last known coordinates.
+        log.borrow_mut().clear();
+        dispatcher.on_disconnect().unwrap();
+        assert_eq!(dispatcher.active_touch_count(), 0);
+        assert!(!dispatcher.has_pressed_state());
+        let expected_pt =
+            clamp_normalized_point(0.75, 0.25, display.width, display.height).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::Touch {
+                    display_id: 0,
+                    pointer_id: 5,
+                    phase: TouchPhase::Cancel,
+                    x: expected_pt.x,
+                    y: expected_pt.y,
+                },
+            ]
+        );
     }
 }

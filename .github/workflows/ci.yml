@@ -61,10 +61,12 @@ jobs:
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
           cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-triage.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-ota.sop.md --mock --approve
           cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
@@ -73,6 +75,7 @@ jobs:
           cargo run -p weir-helper-proto --example helper_ipc_demo
           cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
+          cargo run -p telepane-ws --example ws_loopback_session
           cargo run -p telepane-session --example attended_session
           cargo run -p workgraph-schema --example workspace_flow
 
@@ -97,10 +100,12 @@ jobs:
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
           cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-triage.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-ota.sop.md --mock --approve
           cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
@@ -109,5 +114,6 @@ jobs:
           cargo run -p weir-helper-proto --example helper_ipc_demo
           cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
+          cargo run -p telepane-ws --example ws_loopback_session
           cargo run -p telepane-session --example attended_session
           cargo run -p workgraph-schema --example workspace_flow

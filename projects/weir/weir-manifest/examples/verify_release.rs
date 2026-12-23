@@ -1,7 +1,8 @@
 //! Runnable Weir Manifest demo: validates an RFC 5737 deployment profile,
-//! signs a release manifest with an ephemeral Ed25519 key (`weir-release-manifest-v2`),
-//! verifies a channel-pinned upgrade + streaming SHA-256 artifact, and rejects
-//! channel substitution, key revocation, tampering, and downgrades.
+//! signs desktop and Android APK release manifests with an ephemeral Ed25519 key
+//! (`weir-release-manifest-v2`), verifies channel-pinned upgrades + streaming
+//! SHA-256 artifacts, and rejects channel substitution, Android versionCode
+//! downgrades, signing certificate mismatches, tampering, and key revocation.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -10,8 +11,8 @@ use std::process::ExitCode;
 use chrono::{Duration, Utc};
 use ipnet::Ipv4Net;
 use weir_manifest::{
-    sha256_hex, verify_artifact_reader, ArtifactEntry, DeploymentProfile, ManifestError,
-    ManifestSigner, ReleaseManifest, SemVer,
+    sha256_hex, verify_artifact_reader, AndroidApkMetadata, AndroidUpgradeContext, ArtifactEntry,
+    DeploymentProfile, ManifestError, ManifestSigner, ReleaseManifest, SemVer,
 };
 use weir_policy::SplitPolicy;
 
@@ -65,6 +66,7 @@ fn run_demo() -> Result<(), String> {
             filename: "weir-1.2.0-linux-x86_64.tar.gz".into(),
             sha256_hex: sha256_hex(artifact_payload),
             size_bytes: u64::try_from(artifact_payload.len()).unwrap_or(0),
+            android: None,
         }],
     };
     let signed = signer.sign(manifest.clone()).map_err(|e| e.to_string())?;
@@ -110,7 +112,80 @@ fn run_demo() -> Result<(), String> {
         other => return Err(format!("expected InvalidSignature, got {other:?}")),
     }
 
-    // 4. Key revocation check.
+    // 4. Android APK OTA verification (valid upgrade + versionCode downgrade + cert mismatch).
+    let apk_payload = b"weir-demo-android-panel-apk-v2.1.0";
+    let pinned_cert_sha = sha256_hex(b"example-android-panel-release-cert-der");
+    let android_manifest = ReleaseManifest {
+        channel: "stable".into(),
+        version: "2.1.0".into(),
+        published_at: now - Duration::minutes(1),
+        expires_at: now + Duration::days(14),
+        min_compatible_version: Some("2.0.0".into()),
+        artifacts: vec![ArtifactEntry {
+            target_os: "android".into(),
+            target_arch: "arm64-v8a".into(),
+            filename: "panel-agent-2.1.0-arm64-v8a.apk".into(),
+            sha256_hex: sha256_hex(apk_payload),
+            size_bytes: u64::try_from(apk_payload.len()).unwrap_or(0),
+            android: Some(AndroidApkMetadata {
+                package_name: "org.trestle.panelagent".into(),
+                version_code: 20100,
+                min_sdk: 26,
+                signing_cert_sha256: pinned_cert_sha.clone(),
+            }),
+        }],
+    };
+    let signed_android = signer.sign(android_manifest).map_err(|e| e.to_string())?;
+    let android_ctx = AndroidUpgradeContext {
+        expected_channel: "stable".into(),
+        target_arch: "arm64-v8a".into(),
+        expected_package_name: "org.trestle.panelagent".into(),
+        pinned_signing_cert_sha256: pinned_cert_sha,
+        current_version: SemVer::new(2, 0, 0),
+        current_version_code: 20000,
+        device_sdk: 31,
+    };
+    let verified_android = verifier
+        .verify_android_upgrade(&signed_android, &android_ctx, now)
+        .map_err(|e| e.to_string())?;
+    verify_artifact_reader(&verified_android.artifact, Cursor::new(apk_payload))
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Verified Android APK OTA upgrade -> {} (package: {}, versionCode: {}, file: {})",
+        verified_android.version,
+        verified_android.android.package_name,
+        verified_android.android.version_code,
+        verified_android.artifact.filename
+    );
+
+    let mut downgrade_ctx = android_ctx.clone();
+    downgrade_ctx.current_version_code = 20200;
+    match verifier.verify_android_upgrade(&signed_android, &downgrade_ctx, now) {
+        Err(err @ ManifestError::AndroidVersionCodeDowngrade { .. }) => {
+            println!("Android versionCode downgrade check passed (rejected): {err}");
+        }
+        other => {
+            return Err(format!(
+                "expected AndroidVersionCodeDowngrade, got {other:?}"
+            ));
+        }
+    }
+
+    let mut mismatched_cert_ctx = android_ctx;
+    mismatched_cert_ctx.pinned_signing_cert_sha256 =
+        sha256_hex(b"example-rogue-android-signing-cert-der");
+    match verifier.verify_android_upgrade(&signed_android, &mismatched_cert_ctx, now) {
+        Err(err @ ManifestError::AndroidSigningCertMismatch { .. }) => {
+            println!("Android signing cert mismatch check passed (rejected): {err}");
+        }
+        other => {
+            return Err(format!(
+                "expected AndroidSigningCertMismatch, got {other:?}"
+            ));
+        }
+    }
+
+    // 5. Key revocation check.
     verifier.revoke_key(signer.key_id());
     match verifier.verify_upgrade_for_channel(&signed, "stable", current, now) {
         Err(err @ ManifestError::RevokedKeyId(_)) => {

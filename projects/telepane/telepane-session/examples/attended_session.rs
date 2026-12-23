@@ -108,20 +108,8 @@ async fn run_demo() -> Result<(), String> {
         InMemoryLoopbackChannel::pair_with_config(&rtc_cfg, 16).map_err(|e| e.to_string())?;
 
     let displays = vec![
-        DisplayDescriptor {
-            id: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            is_primary: true,
-        },
-        DisplayDescriptor {
-            id: 1,
-            width: 2560,
-            height: 1440,
-            scale_factor: 1.5,
-            is_primary: false,
-        },
+        DisplayDescriptor::new(0, 1920, 1080, 1.0, true),
+        DisplayDescriptor::new(1, 2560, 1440, 1.5, false),
     ];
     let capturer = SyntheticCapturer::try_new(displays.clone(), PixelFormat::Bgra8)
         .map_err(|e| e.to_string())?;

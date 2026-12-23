@@ -9,13 +9,7 @@
 //! use telepane_proto::DisplayDescriptor;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let displays = vec![DisplayDescriptor {
-//!     id: 0,
-//!     width: 64,
-//!     height: 48,
-//!     scale_factor: 1.0,
-//!     is_primary: true,
-//! }];
+//! let displays = vec![DisplayDescriptor::new(0, 64, 48, 1.0, true)];
 //! let capturer = SyntheticCapturer::try_new(displays, PixelFormat::Nv12)?;
 //! let frame = capturer.capture_frame(0)?;
 //! assert!(frame.is_valid());
@@ -335,13 +329,7 @@ impl SyntheticCapturer {
     /// assert!(matches!(empty, Err(CaptureError::InvalidDisplay(_))));
     ///
     /// let ok = SyntheticCapturer::try_new(
-    ///     vec![DisplayDescriptor {
-    ///         id: 0,
-    ///         width: 1280,
-    ///         height: 720,
-    ///         scale_factor: 1.0,
-    ///         is_primary: true,
-    ///     }],
+    ///     vec![DisplayDescriptor::new(0, 1280, 720, 1.0, true)],
     ///     PixelFormat::I420,
     /// );
     /// assert!(ok.is_ok());
@@ -372,13 +360,7 @@ impl SyntheticCapturer {
 
     /// Creates a single-display synthetic capturer with a `1.0` scale factor.
     pub fn single_display(width: u32, height: u32, format: PixelFormat) -> Self {
-        let primary = DisplayDescriptor {
-            id: 0,
-            width,
-            height,
-            scale_factor: 1.0,
-            is_primary: true,
-        };
+        let primary = DisplayDescriptor::new(0, width, height, 1.0, true);
         Self::new(vec![primary], format)
     }
 
@@ -478,13 +460,7 @@ mod tests {
     use super::*;
 
     fn sample_display(id: u32, width: u32, height: u32) -> DisplayDescriptor {
-        DisplayDescriptor {
-            id,
-            width,
-            height,
-            scale_factor: 1.0,
-            is_primary: id == 0,
-        }
+        DisplayDescriptor::new(id, width, height, 1.0, id == 0)
     }
 
     #[test]

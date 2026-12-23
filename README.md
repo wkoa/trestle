@@ -34,7 +34,7 @@ python3 scripts/check_leaks.py
 python3 scripts/check_dag.py
 python3 scripts/check_public_readiness.py
 
-# Build, lint, test (unit + doc-tests), and check rustdoc across all 19 crates
+# Build, lint, test (unit + doc-tests), and check rustdoc across all 20 crates
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -42,7 +42,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # Run end-to-end developer demos (zero external services required)
 cargo run -p cordon-mcp --example stdio_demo -- --self-test
 cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
-cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md
+cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md
 cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
 cargo run -p waybook-cordon --example network_sop_cordon
 cargo run -p weir-hpke --example handshake_demo
@@ -50,6 +50,7 @@ cargo run -p weir-policy --example policy_sim
 cargo run -p weir-helper-proto --example helper_ipc_demo
 cargo run -p weir-manifest --example verify_release
 cargo run -p telepane-rtc --example loopback_session
+cargo run -p telepane-ws --example ws_loopback_session
 cargo run -p telepane-session --example attended_session
 cargo run -p workgraph-schema --example workspace_flow
 ```
@@ -64,6 +65,6 @@ cargo run -p workgraph-schema --example workspace_flow
 ## Licensing & Governance
 
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-- All 19 core crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
+- All 20 core crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
 - CI enforces [`deny.toml`](deny.toml) to prevent strong copyleft (`AGPL` / `GPL` / `LGPL`) contamination.
 - See [SECURITY.md](SECURITY.md) for Private Vulnerability Reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules.

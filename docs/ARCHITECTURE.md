@@ -1,6 +1,6 @@
 # Trestle Architecture
 
-Trestle is a clean-room Rust monorepo (`MIT OR Apache-2.0`) composed of **five independent sub-projects** (`19` workspace crates) designed for Agent-Native desktop workspaces, executable Living SOPs, zero-trust split-tunnel networking, and lightweight attended remote assistance.
+Trestle is a clean-room Rust monorepo (`MIT OR Apache-2.0`) composed of **five independent sub-projects** (`20` workspace crates) designed for Agent-Native desktop workspaces, executable Living SOPs, zero-trust split-tunnel networking, and lightweight attended remote assistance.
 
 Every sub-project is built to stand alone — with its own brand-neutral identity, README, tests, and runnable examples — so downstream products can consume individual crates or split a sub-project into its own repository via `git subtree split` without refactoring.
 
@@ -45,6 +45,8 @@ flowchart TB
     telepane_capture["telepane-capture"] --> telepane_proto
     telepane_input["telepane-input"] --> telepane_proto
     telepane_rtc["telepane-rtc"] --> telepane_proto
+    telepane_ws["telepane-ws"] --> telepane_proto
+    telepane_ws --> telepane_rtc
     telepane_session["telepane-session"] --> telepane_proto
     telepane_session --> telepane_input
   end
@@ -64,7 +66,7 @@ flowchart TB
 
 ## Security & Safety Invariants
 
-All 19 crates inherit workspace lints (`unsafe_code = "forbid"`, `missing_debug_implementations = "warn"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`) and permissive license enforcement via [`deny.toml`](../deny.toml).
+All 20 crates inherit workspace lints (`unsafe_code = "forbid"`, `missing_debug_implementations = "warn"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`) and permissive license enforcement via [`deny.toml`](../deny.toml).
 
 | Project | Core Security Invariants |
 | --- | --- |
@@ -85,7 +87,7 @@ Trestle `v0.1.0` intentionally ships **pure-Rust, zero-`unsafe`, cross-platform 
 | **Cordon** | `cordon-core`, `cordon-mcp` (JSON-RPC 2.0 + stdio), `cordon-tauri-bridge` (pure-Rust DTO/state bridge) | Optional persistent SQLite/WAL `AuditSink` & `NonceStore` backends; Streamable HTTP MCP transport |
 | **Waybook** | `waybook-spec`, `waybook-runtime`, `waybook-eval`, `waybook-store` (in-memory + FS), `waybook-cordon`, `waybook-cli` | Pluggable LLM `AgentReasoner` provider adapters; step input templating & conditional edges |
 | **Weir** | `weir-hpke`, `weir-policy`, `weir-helper-proto`, `weir-manifest` | OS-specific TUN/routing leaf crates (Windows Wintun/IPHelper, macOS `utun`/NetworkExtension, Linux `netlink`) and privileged helper daemon |
-| **Telepane** | `telepane-proto`, `telepane-capture` (traits + `SyntheticCapturer`), `telepane-input` (traits + `SafeInputDispatcher`), `telepane-rtc` (traits + `InMemoryLoopbackChannel`), `telepane-session` (`HostSession` + `ControllerSession`) | Native OS capture (DXGI/WGC, ScreenCaptureKit, PipeWire), OS input injectors (Win32 `SendInput`/desktop switch, CGEvent, uinput/Wayland), live WebRTC peer transport, GPU viewer |
+| **Telepane** | `telepane-proto`, `telepane-capture` (traits + `SyntheticCapturer`), `telepane-input` (traits + `SafeInputDispatcher` with multi-touch & Android system actions), `telepane-rtc` (traits + `InMemoryLoopbackChannel`), `telepane-ws` (async TCP/WebSocket `DataChannelTransport` & signaling), `telepane-session` (`HostSession` + `ControllerSession`) | Native OS capture (DXGI/WGC, ScreenCaptureKit, PipeWire, Android MediaProjection), OS input injectors (Win32 `SendInput`/desktop switch, CGEvent, Android AccessibilityService), live WebRTC peer transport, GPU viewer |
 | **Workgraph** | `workgraph-schema` (URIs, bidirectional Markdown/Block docs, interactive cards, in-memory `WorkspaceGraph`) | Persistent graph/document sync backends and CRDT/realtime collaboration adapters |
 
 Any future OS FFI leaf crate requiring `unsafe` will remain strictly isolated per [`AGENTS.md`](../AGENTS.md) Article IV.2 with narrow safe wrappers and `// SAFETY:` proofs on every block.

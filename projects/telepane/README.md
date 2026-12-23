@@ -1,36 +1,37 @@
 # Telepane
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust protocol framing & message validation (`telepane-proto`), screen-capture traits + validated `VideoFrame`/`SyntheticCapturer` (`telepane-capture`), desktop-guarded input dispatcher with key-cap & partial-failure recovery (`telepane-input`), zeroized ICE config + `InMemoryLoopbackChannel` transport (`telepane-rtc`), and consent-first `HostSession`/`ControllerSession` state machines with salted constant-time `PasswordOrManual` verification (`telepane-session`) are implemented and tested. Native OS screen capture, OS input injection, live WebRTC peer connections, and GPU viewer adapters are planned as separate leaf crates.
+> **Status**: Alpha (`v0.1.0`) — Pure-Rust protocol framing, touch/system-action messages, JSON signaling envelopes & compact binary `EncodedVideoFrame` wire framing (`telepane-proto`), screen-capture traits + validated `VideoFrame`/`SyntheticCapturer` (`telepane-capture`), desktop-guarded input dispatcher with key-cap, multi-touch pointer cap & partial-failure recovery (`telepane-input`), zeroized ICE config + `InMemoryLoopbackChannel` transport (`telepane-rtc`), async TCP/WebSocket `WsDataChannel` + signaling/video helpers (`telepane-ws`), and consent-first `HostSession`/`ControllerSession` state machines with salted constant-time `PasswordOrManual` verification (`telepane-session`) are implemented and tested. Native OS screen capture, OS/Android input injection backends, live WebRTC peer-connection adapters, and GPU viewer adapters are planned as separate leaf crates.
 
-A clean-room, permissively dual-licensed (`MIT OR Apache-2.0`) Rust core for lightweight attended remote assistance built around WebRTC media/DataChannels and native GPU windowing.
+A clean-room, permissively dual-licensed (`MIT OR Apache-2.0`) Rust core for lightweight attended remote assistance across desktops and touch-first Android conference panels, built around WebRTC/WebSocket DataChannels and native GPU windowing.
 
 ## Design Principles
 
-- **Consent-first attended sessions**: Explicit role (`Controller` vs `Host`) and consent mode (`ManualApproveOnly` or `PasswordOrManual`) negotiation before control traffic begins. `PasswordOrManual` is backed by `SessionPasscode` (random 16-byte salt, SHA-256 digest, constant-time `subtle::ConstantTimeEq` verification, brute-force lockout, and `ZeroizeOnDrop`). Both `HostSession` and `ControllerSession` reject control traffic prior to consent and automatically close unattended pending prompts on `consent_timeout_ms`.
-- **Desktop-context-safe input injection**: Every pointer, key, and text sequence event passes through a `DesktopContextGuard` before reaching the OS `InputInjector`, guaranteeing active desktop attachment, keyboard layout refresh across user/secure desktop transitions, and strict display-ID matching.
-- **Bounded state & resilient stuck-key cleanup**: Concurrently held keys are capped (`MAX_CONCURRENT_PRESSED_KEYS = 256`), key-up releases clear both regular and modifier sets regardless of flag toggles, and `on_disconnect()` retains any failed OS release so retries complete cleanup cleanly.
-- **Zero-copy-ready frame abstractions**: Capture backends emit validated `VideoFrame` payloads backed by `Arc<[u8]>` with `DirtyRect` damage metadata and deterministic `SyntheticCapturer` backends for headless CI.
-- **Transport-agnostic RTC framing**: Length-prefixed control frames (`MAX_FRAME_BYTES = 64 KiB`) with semantic message validation run over an async `DataChannelTransport` trait, with zeroized ICE credentials (`IceServerConfig: Zeroize + ZeroizeOnDrop`) and an in-memory loopback pair for deterministic end-to-end tests.
+- **Consent-first attended sessions**: Explicit role (`Controller` vs `Host`) and consent mode (`ManualApproveOnly` or `PasswordOrManual`) negotiation before control traffic begins. `PasswordOrManual` is backed by `SessionPasscode` (random 16-byte salt, SHA-256 digest, constant-time `subtle::ConstantTimeEq` verification, brute-force lockout, and `ZeroizeOnDrop`). Both `HostSession` and `ControllerSession` reject pointer, keyboard, touch, and system-action traffic prior to consent and automatically close unattended pending prompts on `consent_timeout_ms`.
+- **Desktop- & touch-safe input injection**: Every pointer, key, text sequence, multi-touch (`TouchEvent`), and Android/panel hardware navigation (`SystemAction`: `Home`, `Back`, `Recents`, `PowerToggle`, `WakeScreen`, `VolumeUp`, `VolumeDown`, `VolumeMute`, `SwitchInputSource`) event passes through a `DesktopContextGuard` before reaching the `InputInjector`, guaranteeing active context attachment, finite/clamped coordinates, validated touch pressure (`[0.0, 1.0]`), and strict display-ID matching.
+- **Bounded state & resilient disconnect cleanup**: Concurrently held keys (`MAX_CONCURRENT_PRESSED_KEYS = 256`) and active multi-touch pointers (`MAX_CONCURRENT_TOUCH_POINTERS = 16`) are strictly capped, key-up releases clear both regular and modifier sets regardless of flag toggles, and `on_disconnect()` emits releases plus `TouchPhase::Cancel` for every active pointer while retaining any failed OS release so retries complete cleanup cleanly.
+- **Zero-copy-ready capture & compact binary video framing**: Capture backends emit validated `VideoFrame` payloads backed by `Arc<[u8]>` with `DirtyRect` damage metadata and deterministic `SyntheticCapturer` backends for headless CI. Compressed video packets (`EncodedVideoFrame`: H.264 / VP8 / JPEG, bounded at `MAX_VIDEO_PACKET_BYTES = 512 KiB`, carrying `DisplayRotation`) serialize via a 40-byte big-endian binary header + raw payload (`encode_video_frame` / `decode_video_frame`) with zero base64 overhead and redacted `Debug` output.
+- **Transport-agnostic DataChannel & real WebSocket transport**: Length-prefixed control frames (`MAX_FRAME_BYTES = 64 KiB`) and binary video packets run over an async `DataChannelTransport` trait, implemented by both `InMemoryLoopbackChannel` (`telepane-rtc`, with zeroized `IceServerConfig`) and `WsDataChannel` (`telepane-ws`, over `tokio-tungstenite` with split lock-free-concurrency sink/stream halves, bidirectional size enforcement, `Ping`/`Pong`/`Close` handling, and bounded JSON `SignalingEnvelope` helpers).
 
 ## Crates
 
 ```text
-telepane-proto    (zero internal deps — protocol messages, ValidationError, length-prefixed framing codec)
+telepane-proto    (zero internal deps — protocol messages, touch/system-action types, DisplayRotation, SignalingEnvelope, compact binary EncodedVideoFrame codec, length-prefixed JSON framing)
 telepane-capture  (depends on telepane-proto — capture traits, validated VideoFrame, SyntheticCapturer)
-telepane-input    (depends on telepane-proto — DesktopContextGuard, InputInjector, SafeInputDispatcher)
+telepane-input    (depends on telepane-proto — DesktopContextGuard, InputInjector, SafeInputDispatcher with key & multi-touch caps + disconnect cancel cleanup)
 telepane-rtc      (depends on telepane-proto — zeroized IceServerConfig, RtcSessionConfig, DataChannelTransport, InMemoryLoopbackChannel)
-telepane-session  (depends on telepane-proto & telepane-input — HostSession, ControllerSession, SessionPasscode, ClipboardGuard, FramePacer)
+telepane-ws       (depends on telepane-proto & telepane-rtc — async TCP/WebSocket WsDataChannel, WsConfig, send_signaling/recv_signaling, send_video_frame/recv_video_frame)
+telepane-session  (depends on telepane-proto & telepane-input — HostSession, ControllerSession with touch/system-action builders, SessionPasscode, ClipboardGuard, FramePacer)
 ```
 
 Planned leaf crates (not yet implemented):
-- Native OS screen capture backends (Windows DXGI/WGC, macOS ScreenCaptureKit, Linux PipeWire/Portal)
-- Native OS input injection & desktop-context guards
+- Native OS screen capture backends (Windows DXGI/WGC, macOS ScreenCaptureKit, Linux PipeWire/Portal, Android MediaProjection)
+- Native OS & Android AccessibilityService input injection adapters
 - Live WebRTC peer-connection adapter implementing `DataChannelTransport`
 - Native GPU remote viewer client
 
 ## Quickstart
 
-Run either self-contained end-to-end async remote assistance session demo:
+Run any of the self-contained end-to-end async remote assistance session demos:
 
 ```bash
 # 1. Low-level DataChannel loopback + SafeInputDispatcher demo
@@ -39,10 +40,15 @@ cargo run -p telepane-rtc --example loopback_session
 # 2. Full ControllerSession <-> InMemoryLoopbackChannel <-> HostSession walkthrough
 #    (pre-consent block, explicit consent, display switch, clipboard loop guard, frame pacing, revocation cleanup)
 cargo run -p telepane-session --example attended_session
+
+# 3. Real localhost TCP/WebSocket (127.0.0.1:0) Android panel session walkthrough
+#    (JSON SignalingEnvelope, rotated DisplayDescriptor, pre-consent block, explicit consent,
+#     binary EncodedVideoFrame transfer, TouchEvent + SystemAction::Home, disconnect touch-cancel cleanup)
+cargo run -p telepane-ws --example ws_loopback_session
 ```
 
 ## Quick Verification
 
 ```bash
-cargo test -p telepane-proto -p telepane-capture -p telepane-input -p telepane-rtc -p telepane-session
+cargo test -p telepane-proto -p telepane-capture -p telepane-input -p telepane-rtc -p telepane-ws -p telepane-session
 ```

@@ -500,13 +500,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             role: SessionRole::Host,
             consent_mode: ConsentMode::PasswordOrManual,
-            displays: vec![DisplayDescriptor {
-                id: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-                is_primary: true,
-            }],
+            displays: vec![DisplayDescriptor::new(0, 1920, 1080, 1.0, true)],
             supports_clipboard: true,
         };
         send_framed(&host, &handshake).await.unwrap();
