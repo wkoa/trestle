@@ -596,9 +596,15 @@ mod tests {
         assert!(verify_artifact_bytes(entry, artifact_bytes).is_ok());
 
         let bad_bytes = verify_artifact_bytes(entry, b"tampered binary payload bytes!");
-        assert!(matches!(bad_bytes, Err(ManifestError::ArtifactSizeMismatch { .. })));
+        assert!(matches!(
+            bad_bytes,
+            Err(ManifestError::ArtifactSizeMismatch { .. })
+        ));
         let same_len_bad = verify_artifact_bytes(entry, b"clean-room binary payload byte!");
-        assert!(matches!(same_len_bad, Err(ManifestError::ArtifactDigestMismatch { .. })));
+        assert!(matches!(
+            same_len_bad,
+            Err(ManifestError::ArtifactDigestMismatch { .. })
+        ));
 
         // Tampering with signed manifest fails signature check.
         let mut tampered = signed.clone();
@@ -625,7 +631,9 @@ mod tests {
         // Unpinned key is rejected.
         let rogue = ManifestSigner::generate("rogue-key").unwrap();
         let rogue_signed = rogue.sign(signed.manifest).unwrap();
-        let rogue_err = verifier.verify_upgrade(&rogue_signed, cur, now).unwrap_err();
+        let rogue_err = verifier
+            .verify_upgrade(&rogue_signed, cur, now)
+            .unwrap_err();
         assert_eq!(rogue_err, ManifestError::UnknownKeyId("rogue-key".into()));
     }
 
@@ -648,7 +656,10 @@ mod tests {
             signer.verifying_key_hex()
         );
         let err = DeploymentProfile::from_json_str(&bad_json).unwrap_err();
-        assert_eq!(err, ManifestError::Policy(PolicyError::DefaultRouteForbidden));
+        assert_eq!(
+            err,
+            ManifestError::Policy(PolicyError::DefaultRouteForbidden)
+        );
 
         assert!(SemVer::parse("1.2.3").is_ok());
         assert!(SemVer::parse("v1.2.3").is_err());

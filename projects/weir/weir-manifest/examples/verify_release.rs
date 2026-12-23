@@ -45,7 +45,9 @@ fn run_demo() -> Result<(), String> {
 
     let json = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
     let parsed_profile = DeploymentProfile::from_json_str(&json).map_err(|e| e.to_string())?;
-    let verifier = parsed_profile.build_manifest_verifier().map_err(|e| e.to_string())?;
+    let verifier = parsed_profile
+        .build_manifest_verifier()
+        .map_err(|e| e.to_string())?;
 
     let now = Utc::now();
     let artifact_payload = b"weir-demo-installer-payload-v1.2.0";
@@ -66,7 +68,9 @@ fn run_demo() -> Result<(), String> {
     let signed = signer.sign(manifest).map_err(|e| e.to_string())?;
 
     let current = SemVer::new(1, 1, 0);
-    let next = verifier.verify_upgrade(&signed, current, now).map_err(|e| e.to_string())?;
+    let next = verifier
+        .verify_upgrade(&signed, current, now)
+        .map_err(|e| e.to_string())?;
     let entry = signed
         .manifest
         .artifact_for("linux", "x86_64")

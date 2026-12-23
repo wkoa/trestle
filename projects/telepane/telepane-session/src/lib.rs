@@ -224,7 +224,9 @@ where
 
     /// Returns the currently selected display descriptor.
     pub fn active_display(&self) -> Option<&DisplayDescriptor> {
-        self.displays.iter().find(|d| d.id == self.active_display_id)
+        self.displays
+            .iter()
+            .find(|d| d.id == self.active_display_id)
     }
 
     /// Borrows the underlying desktop-safe input dispatcher.
@@ -584,10 +586,15 @@ mod tests {
             text: "diagnostic-code-42".into(),
         };
         let applied = session.handle_control_message(&clip, 20).unwrap();
-        assert_eq!(applied, HostEvent::ClipboardUpdated("diagnostic-code-42".into()));
+        assert_eq!(
+            applied,
+            HostEvent::ClipboardUpdated("diagnostic-code-42".into())
+        );
 
         // Echoing the exact same text back out must be suppressed.
-        assert!(session.prepare_local_clipboard("diagnostic-code-42").is_none());
+        assert!(session
+            .prepare_local_clipboard("diagnostic-code-42")
+            .is_none());
 
         // Fresh local text is emitted once, and its remote echo is suppressed.
         let outbound = session.prepare_local_clipboard("host-reply-99").unwrap();

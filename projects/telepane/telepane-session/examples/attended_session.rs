@@ -93,8 +93,8 @@ async fn run_demo() -> Result<(), String> {
     ];
     let dispatcher = SafeInputDispatcher::new(DemoDesktopGuard, DemoInjector);
     let policy = HostPolicy::default();
-    let mut host = HostSession::new(policy, displays, dispatcher, 1_000)
-        .map_err(|e| e.to_string())?;
+    let mut host =
+        HostSession::new(policy, displays, dispatcher, 1_000).map_err(|e| e.to_string())?;
 
     let controller_hello = SessionNegotiation {
         protocol_version: PROTOCOL_VERSION,
@@ -103,11 +103,19 @@ async fn run_demo() -> Result<(), String> {
         displays: Vec::new(),
         supports_clipboard: true,
     };
-    send_framed(&controller_ch, &controller_hello).await.map_err(|e| e.to_string())?;
+    send_framed(&controller_ch, &controller_hello)
+        .await
+        .map_err(|e| e.to_string())?;
     let hello: SessionNegotiation = recv_framed(&host_ch).await.map_err(|e| e.to_string())?;
-    let host_reply = host.handle_negotiation(&hello, 1_010).map_err(|e| e.to_string())?;
-    send_framed(&host_ch, &host_reply).await.map_err(|e| e.to_string())?;
-    let _: SessionNegotiation = recv_framed(&controller_ch).await.map_err(|e| e.to_string())?;
+    let host_reply = host
+        .handle_negotiation(&hello, 1_010)
+        .map_err(|e| e.to_string())?;
+    send_framed(&host_ch, &host_reply)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _: SessionNegotiation = recv_framed(&controller_ch)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let early = host.handle_control_message(
         &ControlMessage::TextSequence {
@@ -150,17 +158,23 @@ async fn run_demo() -> Result<(), String> {
         },
     ];
     for (idx, msg) in messages.iter().enumerate() {
-        send_framed(&controller_ch, msg).await.map_err(|e| e.to_string())?;
+        send_framed(&controller_ch, msg)
+            .await
+            .map_err(|e| e.to_string())?;
         let inbound: ControlMessage = recv_framed(&host_ch).await.map_err(|e| e.to_string())?;
         let ts = 1_100 + u64::try_from(idx).unwrap_or(0) * 50;
-        let event = host.handle_control_message(&inbound, ts).map_err(|e| e.to_string())?;
+        let event = host
+            .handle_control_message(&inbound, ts)
+            .map_err(|e| e.to_string())?;
         println!("Processed message -> {event:?}");
     }
 
     let echo = host.prepare_local_clipboard("ticket-2026-demo");
     println!("Clipboard echo suppressed: {}", echo.is_none());
 
-    let closed = host.revoke("operator clicked disconnect").map_err(|e| e.to_string())?;
+    let closed = host
+        .revoke("operator clicked disconnect")
+        .map_err(|e| e.to_string())?;
     println!(
         "Session revoked -> {closed:?} (held_state={})",
         host.dispatcher().has_pressed_state()

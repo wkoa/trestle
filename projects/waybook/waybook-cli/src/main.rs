@@ -582,7 +582,10 @@ mod tests {
         assert_eq!(resume_code, ExitCode::SUCCESS);
         assert!(store.list_checkpoints().unwrap().is_empty());
         assert_eq!(
-            store.load_traces("sop-network-split-diagnose").unwrap().len(),
+            store
+                .load_traces("sop-network-split-diagnose")
+                .unwrap()
+                .len(),
             1
         );
         assert_eq!(drift_command(&sop_path, &state_dir), ExitCode::SUCCESS);

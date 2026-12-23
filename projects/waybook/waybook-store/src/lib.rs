@@ -56,23 +56,35 @@ impl InMemoryStore {
 impl CheckpointStore for InMemoryStore {
     fn save_checkpoint(&self, checkpoint: &RunCheckpoint) -> Result<(), StoreError> {
         validate_sop_id(&checkpoint.sop_id)?;
-        let mut map = self.checkpoints.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut map = self
+            .checkpoints
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
         map.insert(checkpoint.run_id, checkpoint.clone());
         Ok(())
     }
 
     fn load_checkpoint(&self, run_id: Uuid) -> Result<Option<RunCheckpoint>, StoreError> {
-        let map = self.checkpoints.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let map = self
+            .checkpoints
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
         Ok(map.get(&run_id).cloned())
     }
 
     fn delete_checkpoint(&self, run_id: Uuid) -> Result<bool, StoreError> {
-        let mut map = self.checkpoints.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut map = self
+            .checkpoints
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
         Ok(map.remove(&run_id).is_some())
     }
 
     fn list_checkpoints(&self) -> Result<Vec<RunCheckpoint>, StoreError> {
-        let map = self.checkpoints.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let map = self
+            .checkpoints
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
         Ok(map.values().cloned().collect())
     }
 }
@@ -81,7 +93,9 @@ impl TraceStore for InMemoryStore {
     fn append_trace(&self, trace: &ExecutionTrace) -> Result<(), StoreError> {
         validate_sop_id(&trace.sop_id)?;
         let mut map = self.traces.lock().map_err(|_| StoreError::LockPoisoned)?;
-        map.entry(trace.sop_id.clone()).or_default().push(trace.clone());
+        map.entry(trace.sop_id.clone())
+            .or_default()
+            .push(trace.clone());
         Ok(())
     }
 
