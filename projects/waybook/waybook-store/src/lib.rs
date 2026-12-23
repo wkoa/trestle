@@ -299,6 +299,10 @@ impl FsStore {
         self.checkpoints_dir().join(format!("{run_id}.json"))
     }
 
+    fn checkpoint_lock_path(&self, run_id: Uuid) -> PathBuf {
+        self.checkpoints_dir().join(format!("{run_id}.lock"))
+    }
+
     fn trace_path(&self, sop_id: &str) -> Result<PathBuf, StoreError> {
         validate_sop_id(sop_id)?;
         Ok(self.traces_dir().join(format!("{sop_id}.jsonl")))
@@ -317,6 +321,7 @@ impl CheckpointStore for FsStore {
         let dir = self.checkpoints_dir();
         ensure_private_dir(&dir)?;
 
+        let _lock = FileLockGuard::acquire(self.checkpoint_lock_path(checkpoint.run_id))?;
         let target = self.checkpoint_path(checkpoint.run_id);
         let tmp_name = format!("{}.{}.tmp", checkpoint.run_id, Uuid::new_v4());
         let tmp_path = dir.join(tmp_name);
@@ -355,36 +360,43 @@ impl CheckpointStore for FsStore {
     fn claim_checkpoint(&self, run_id: Uuid) -> Result<Option<RunCheckpoint>, StoreError> {
         self.ensure_writable()?;
         let dir = self.checkpoints_dir();
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let _lock = FileLockGuard::acquire(self.checkpoint_lock_path(run_id))?;
         let path = self.checkpoint_path(run_id);
-        let claimed_path = dir.join(format!("{run_id}.{}.claimed", Uuid::new_v4()));
-
-        match fs::rename(&path, &claimed_path) {
-            Ok(()) => {}
+        let raw = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(StoreError::Io(err)),
-        }
-
-        let _cleanup = CleanupGuard::new(claimed_path.clone());
-        let raw = fs::read(&claimed_path)?;
-        let cp = parse_checkpoint_bytes(&claimed_path, &raw)?;
+        };
+        let cp = parse_checkpoint_bytes(&path, &raw)?;
         if cp.run_id != run_id {
             return Err(StoreError::CheckpointIdMismatch {
                 expected: run_id,
                 found: cp.run_id,
             });
         }
-        // Remove the claimed file before syncing the directory.
-        drop(_cleanup);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StoreError::Io(err)),
+        }
         sync_directory(&dir)?;
         Ok(Some(cp))
     }
 
     fn delete_checkpoint(&self, run_id: Uuid) -> Result<bool, StoreError> {
         self.ensure_writable()?;
+        let dir = self.checkpoints_dir();
+        if !dir.exists() {
+            return Ok(false);
+        }
+        let _lock = FileLockGuard::acquire(self.checkpoint_lock_path(run_id))?;
         let path = self.checkpoint_path(run_id);
         match fs::remove_file(&path) {
             Ok(()) => {
-                sync_directory(&self.checkpoints_dir())?;
+                sync_directory(&dir)?;
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -615,9 +627,10 @@ impl FileLockGuard {
                 Ok(mut file) => {
                     let _ = writeln!(file, "pid={}", std::process::id());
                     let _ = file.sync_all();
+                    drop(file);
                     return Ok(Self { path });
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(err) if is_lock_contention(&err) => {
                     if is_stale_lock(&path) {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -633,8 +646,23 @@ impl FileLockGuard {
     }
 }
 
+fn is_lock_contention(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::AlreadyExists
+        || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied)
+}
+
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            // Rename away from the lockfile name first so NTFS delete-pending
+            // state does not stall the next contender's `create_new` call.
+            let tombstone = self.path.with_extension(format!("{}.del", Uuid::new_v4()));
+            if fs::rename(&self.path, &tombstone).is_ok() {
+                let _ = fs::remove_file(&tombstone);
+                return;
+            }
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
