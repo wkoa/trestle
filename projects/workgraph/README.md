@@ -1,18 +1,22 @@
 # Workgraph
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust typed entity URI (`workgraph://<kind>/<id>`), dual-representation Markdown/Block document patching with optimistic revision concurrency, and Agent-Native interactive IM card schemas are implemented and tested.
+> **Status**: Alpha (`v0.1.0`) — Pure-Rust typed entity URIs (`workgraph://<kind>/<id>`), bidirectional dual-representation Markdown/Block documents with atomic optimistic-concurrency patching, validated Agent-Native interactive IM cards, and an in-memory `WorkspaceGraph` backlink index are implemented and tested.
 
 An independent, clean-room **Agent-Native Workspace Collaboration Schema** written in pure Rust (`MIT OR Apache-2.0`) with zero dependencies on other Trestle sub-projects.
 
 ## Core Concepts
 
-- **Unified Entity Graph (`EntityRef`)**: Every workspace object — messages, threads, documents, blocks, tasks, SOPs, SOP runs, approvals, and managed endpoints — shares a canonical URI (`workgraph://<kind>/<id>`) with strict character and length validation.
-- **Dual-Representation Documents (`Document`, `Block`, `DocumentPatch`)**: Documents are stored as typed blocks with stable IDs for surgical, optimistic-concurrency agent patches (`expected_revision`) while rendering deterministically to clean human-readable Markdown.
-- **Interactive Collaboration Cards (`InteractiveCard`)**: Typed IM card payloads for human-in-the-loop approval requests, live SOP run progress, and structured agent edit proposals.
+- **Unified Entity Graph (`EntityRef`, `EntityKind`)**: Every workspace object — messages, threads, documents, blocks, tasks, SOPs, SOP runs, approvals, managed endpoints, and interactive cards — shares a canonical URI (`workgraph://<kind>/<id>`) with strict character, length, traversal (`..`), leading/trailing dot, and Windows reserved device-name validation.
+- **Bidirectional Dual-Representation Documents (`Document`, `Block`, `DocumentPatch`)**:
+  - Documents store typed blocks (`Heading`, `Paragraph`, `ChecklistItem`, `CodeFence`, `Callout`, `EntityEmbed`) with stable block IDs for atomic, optimistic-concurrency agent patches (`expected_revision`, checked revision increments, non-empty patch validation).
+  - Safe Markdown rendering computes dynamic backtick fence lengths for nested code blocks, prefixes every line of multi-line GFM callouts (`> [!NOTE]` / `> [!WARNING]` / `> [!CAUTION]`), and escapes link delimiters in embedded captions.
+  - Deterministic `Document::from_markdown` parses Markdown back into validated blocks with stable sequential IDs (`b1`, `b2`, ...) or preserves exact block IDs via optional `<!-- wg:block:<id> -->` anchor comments (`render_markdown_with_anchors`).
+- **Interactive Collaboration Cards (`InteractiveCard`)**: Strictly validated IM card payloads for HITL approval requests (canonical risk tiers, hex digests, positive expiry), live SOP progress (step bounds and non-empty suspended steps), and structured agent edit proposals (`base_revision >= 1`).
+- **Pure-Rust Entity Index (`WorkspaceGraph`)**: In-memory document and card store supporting atomic `apply_document_patch` updates and bidirectional `outgoing_refs` / `incoming_refs` backlink queries across embedded document entities and interactive cards.
 
 ## Crates
 
-- `workgraph-schema`: Core entity URI parser/validator, dual-representation block document patch engine, and interactive IM card schema validator.
+- `workgraph-schema`: Entity URI parser/validator (`entity`), bidirectional Markdown/Block document engine (`document`), interactive IM card validator (`card`), error types (`error`), and pure-Rust entity backlink index (`graph`).
 
 ## Quickstart
 
@@ -20,6 +24,9 @@ An independent, clean-room **Agent-Native Workspace Collaboration Schema** writt
 # Run the end-to-end Agent-Native workspace collaboration flow
 cargo run -p workgraph-schema --example workspace_flow
 
-# Run all schema and patch invariant tests
+# Run all schema, Markdown round-trip, patch, card, and graph tests
 cargo test -p workgraph-schema
+
+# Verify rustdoc and doctests
+RUSTDOCFLAGS="-D warnings" cargo doc -p workgraph-schema --no-deps
 ```

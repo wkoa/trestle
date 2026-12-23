@@ -1,558 +1,83 @@
 //! Workgraph Schema: clean-room entity graph URIs (`workgraph://<kind>/<id>`),
-//! dual-representation Markdown/Block documents with optimistic revision locking,
-//! and Agent-Native interactive collaboration card payloads.
+//! bidirectional dual-representation Markdown/Block documents with optimistic
+//! revision locking, Agent-Native interactive collaboration card schemas, and
+//! an in-memory [`WorkspaceGraph`] backlink index.
+//!
+//! # Architecture
+//!
+//! - [`entity`]: Canonical [`EntityKind`] and [`EntityRef`] URI parser/formatter with
+//!   strict identifier hardening (path-traversal, dot, and Windows reserved-name rejection).
+//! - [`document`]: Dual-representation [`Document`], [`Block`], [`BlockKind`], atomic
+//!   optimistic-concurrency [`DocumentPatch`], safe Markdown rendering, and deterministic
+//!   [`Document::from_markdown`] parsing with optional `<!-- wg:block:<id> -->` anchor preservation.
+//! - [`card`]: Validated [`InteractiveCard`] payloads for HITL approvals, SOP progress,
+//!   and agent document edit proposals.
+//! - [`graph`]: Pure-Rust [`WorkspaceGraph`] store maintaining atomic patch updates and
+//!   bidirectional `outgoing_refs` / `incoming_refs` indices across documents and cards.
+//!
+//! # Quick Example
+//!
+//! ```
+//! use workgraph_schema::{
+//!     Block, BlockKind, CalloutTone, Document, DocumentPatch, EntityKind, EntityRef, PatchOp,
+//!     WorkspaceGraph,
+//! };
+//!
+//! let run_ref = EntityRef::new(EntityKind::SopRun, "run-2026-001").unwrap();
+//! let md = "# Network Triage\n\n## Findings\n\n- [ ] Probe `198.51.100.10`\n\n> Embedded [Live Run](workgraph://sop_run/run-2026-001)";
+//!
+//! let doc = Document::from_markdown("inc-42", md).unwrap();
+//! assert_eq!(doc.render_markdown(), md);
+//!
+//! let mut graph = WorkspaceGraph::new();
+//! let doc_ref = graph.insert_document(doc).unwrap();
+//! assert!(graph.incoming_refs(&run_ref).contains(&doc_ref));
+//!
+//! let patch = DocumentPatch {
+//!     expected_revision: 1,
+//!     author: "triage-agent".into(),
+//!     summary: "Mark probe complete and append note".into(),
+//!     ops: vec![
+//!         PatchOp::ToggleChecklist {
+//!             block_id: "b2".into(),
+//!             checked: true,
+//!         },
+//!         PatchOp::InsertAfter {
+//!             after_block_id: Some("b3".into()),
+//!             block: Block::new(
+//!                 "b4",
+//!                 BlockKind::Callout {
+//!                     tone: CalloutTone::Info,
+//!                     text: "Prefix 198.51.100.0/24 verified.\nNo route drift detected.".into(),
+//!                 },
+//!             )
+//!             .unwrap(),
+//!         },
+//!     ],
+//! };
+//!
+//! let rev = graph.apply_document_patch(&doc_ref, &patch).unwrap();
+//! assert_eq!(rev, 2);
+//! ```
 
-use std::collections::BTreeSet;
-use std::fmt;
-use std::str::FromStr;
+pub mod card;
+pub mod document;
+pub mod entity;
+pub mod error;
+pub mod graph;
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
-/// Canonical URI scheme prefix for Workgraph entities.
-pub const ENTITY_URI_SCHEME: &str = "workgraph://";
-
-/// Maximum permitted length of an entity identifier segment.
-pub const MAX_ENTITY_ID_LEN: usize = 128;
-
-/// Validation and patching errors emitted by Workgraph schemas.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum SchemaError {
-    #[error("entity URI must start with '{ENTITY_URI_SCHEME}'")]
-    InvalidScheme,
-    #[error("malformed entity URI: expected 'workgraph://<kind>/<id>'")]
-    MalformedUri,
-    #[error("unknown entity kind '{0}'")]
-    UnknownEntityKind(String),
-    #[error("invalid entity identifier '{0}'")]
-    InvalidEntityId(String),
-    #[error("duplicate block identifier '{0}'")]
-    DuplicateBlockId(String),
-    #[error("block '{0}' was not found in document")]
-    BlockNotFound(String),
-    #[error("revision conflict: expected {expected}, actual {actual}")]
-    RevisionConflict { expected: u64, actual: u64 },
-    #[error("invalid heading level {0} (must be between 1 and 6)")]
-    InvalidHeadingLevel(u8),
-    #[error("block '{0}' is not a checklist item")]
-    NotChecklistBlock(String),
-    #[error("invalid card: {0}")]
-    InvalidCard(String),
-}
-
-/// First-class object kinds addressable across an Agent-Native workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntityKind {
-    Message,
-    Thread,
-    Document,
-    Block,
-    Task,
-    Sop,
-    SopRun,
-    Approval,
-    Endpoint,
-}
-
-impl EntityKind {
-    /// Returns the canonical lowercase path segment for this entity kind.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Message => "message",
-            Self::Thread => "thread",
-            Self::Document => "document",
-            Self::Block => "block",
-            Self::Task => "task",
-            Self::Sop => "sop",
-            Self::SopRun => "sop_run",
-            Self::Approval => "approval",
-            Self::Endpoint => "endpoint",
-        }
-    }
-}
-
-impl fmt::Display for EntityKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for EntityKind {
-    type Err = SchemaError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "message" => Ok(Self::Message),
-            "thread" => Ok(Self::Thread),
-            "document" => Ok(Self::Document),
-            "block" => Ok(Self::Block),
-            "task" => Ok(Self::Task),
-            "sop" => Ok(Self::Sop),
-            "sop_run" => Ok(Self::SopRun),
-            "approval" => Ok(Self::Approval),
-            "endpoint" => Ok(Self::Endpoint),
-            other => Err(SchemaError::UnknownEntityKind(other.to_string())),
-        }
-    }
-}
-
-/// Typed reference to any workspace entity (`workgraph://<kind>/<id>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct EntityRef {
-    pub kind: EntityKind,
-    pub id: String,
-}
-
-impl EntityRef {
-    /// Creates and validates an [`EntityRef`].
-    pub fn new(kind: EntityKind, id: impl Into<String>) -> Result<Self, SchemaError> {
-        let id = id.into();
-        validate_entity_id(&id)?;
-        Ok(Self { kind, id })
-    }
-
-    /// Parses a `workgraph://<kind>/<id>` URI string into a validated [`EntityRef`].
-    pub fn parse_uri(uri: &str) -> Result<Self, SchemaError> {
-        let Some(rest) = uri.strip_prefix(ENTITY_URI_SCHEME) else {
-            return Err(SchemaError::InvalidScheme);
-        };
-        let Some((raw_kind, raw_id)) = rest.split_once('/') else {
-            return Err(SchemaError::MalformedUri);
-        };
-        if raw_id.contains('/') {
-            return Err(SchemaError::MalformedUri);
-        }
-        let kind = EntityKind::from_str(raw_kind)?;
-        Self::new(kind, raw_id)
-    }
-
-    /// Formats this reference as a canonical `workgraph://<kind>/<id>` URI.
-    pub fn to_uri(&self) -> String {
-        format!("{ENTITY_URI_SCHEME}{}/{}", self.kind.as_str(), self.id)
-    }
-}
-
-impl fmt::Display for EntityRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{ENTITY_URI_SCHEME}{}/{}", self.kind.as_str(), self.id)
-    }
-}
-
-impl FromStr for EntityRef {
-    type Err = SchemaError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_uri(s)
-    }
-}
-
-fn validate_entity_id(id: &str) -> Result<(), SchemaError> {
-    if id.is_empty() || id.len() > MAX_ENTITY_ID_LEN || id.contains("..") {
-        return Err(SchemaError::InvalidEntityId(id.to_string()));
-    }
-    let valid_chars = id
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
-    let starts_alnum = id
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !valid_chars || !starts_alnum {
-        return Err(SchemaError::InvalidEntityId(id.to_string()));
-    }
-    Ok(())
-}
-
-/// Visual tone for structured callout blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CalloutTone {
-    Info,
-    Warning,
-    Critical,
-}
-
-impl CalloutTone {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Info => "NOTE",
-            Self::Warning => "WARNING",
-            Self::Critical => "CAUTION",
-        }
-    }
-}
-
-/// Typed content variant of a single dual-representation document block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockKind {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    ChecklistItem { checked: bool, text: String },
-    CodeFence { language: String, code: String },
-    Callout { tone: CalloutTone, text: String },
-    EntityEmbed { target: EntityRef, caption: String },
-}
-
-impl BlockKind {
-    fn validate(&self) -> Result<(), SchemaError> {
-        match self {
-            Self::Heading { level, .. } if !(1..=6).contains(level) => {
-                Err(SchemaError::InvalidHeadingLevel(*level))
-            }
-            Self::EntityEmbed { target, .. } => validate_entity_id(&target.id),
-            _ => Ok(()),
-        }
-    }
-
-    fn render_markdown(&self) -> String {
-        match self {
-            Self::Heading { level, text } => {
-                let hashes = "#".repeat(usize::from(*level));
-                format!("{hashes} {text}")
-            }
-            Self::Paragraph { text } => text.clone(),
-            Self::ChecklistItem { checked, text } => {
-                let mark = if *checked { "x" } else { " " };
-                format!("- [{mark}] {text}")
-            }
-            Self::CodeFence { language, code } => format!("```{language}\n{code}\n```"),
-            Self::Callout { tone, text } => {
-                let label = tone.label();
-                format!("> [!{label}] {text}")
-            }
-            Self::EntityEmbed { target, caption } => {
-                let uri = target.to_uri();
-                format!("> Embedded [{caption}]({uri})")
-            }
-        }
-    }
-}
-
-/// Single addressable block inside a dual-representation [`Document`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Block {
-    pub id: String,
-    pub kind: BlockKind,
-}
-
-impl Block {
-    /// Creates and validates a block with a stable identifier.
-    pub fn new(id: impl Into<String>, kind: BlockKind) -> Result<Self, SchemaError> {
-        let id = id.into();
-        validate_entity_id(&id)?;
-        kind.validate()?;
-        Ok(Self { id, kind })
-    }
-}
-
-/// Single surgical block-level edit operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum PatchOp {
-    InsertAfter {
-        after_block_id: Option<String>,
-        block: Block,
-    },
-    ReplaceBlock {
-        block_id: String,
-        kind: BlockKind,
-    },
-    ToggleChecklist {
-        block_id: String,
-        checked: bool,
-    },
-    DeleteBlock {
-        block_id: String,
-    },
-}
-
-/// Optimistic-concurrency batch of block operations proposed by a human or agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentPatch {
-    pub expected_revision: u64,
-    pub author: String,
-    pub summary: String,
-    pub ops: Vec<PatchOp>,
-}
-
-/// Dual-representation workspace document (structured blocks + deterministic Markdown view).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Document {
-    pub doc_ref: EntityRef,
-    pub title: String,
-    pub revision: u64,
-    pub blocks: Vec<Block>,
-}
-
-impl Document {
-    /// Creates a validated revision-1 document.
-    pub fn new(
-        id: impl Into<String>,
-        title: impl Into<String>,
-        blocks: Vec<Block>,
-    ) -> Result<Self, SchemaError> {
-        let doc_ref = EntityRef::new(EntityKind::Document, id)?;
-        let mut seen = BTreeSet::new();
-        for block in &blocks {
-            validate_entity_id(&block.id)?;
-            block.kind.validate()?;
-            if !seen.insert(block.id.clone()) {
-                return Err(SchemaError::DuplicateBlockId(block.id.clone()));
-            }
-        }
-        Ok(Self {
-            doc_ref,
-            title: title.into(),
-            revision: 1,
-            blocks,
-        })
-    }
-
-    /// Atomically validates and applies `patch` against this document, bumping `revision` on success.
-    pub fn apply_patch(&mut self, patch: &DocumentPatch) -> Result<u64, SchemaError> {
-        if patch.expected_revision != self.revision {
-            return Err(SchemaError::RevisionConflict {
-                expected: patch.expected_revision,
-                actual: self.revision,
-            });
-        }
-
-        let mut staged = self.blocks.clone();
-        for op in &patch.ops {
-            apply_single_op(&mut staged, op)?;
-        }
-
-        self.blocks = staged;
-        self.revision = self.revision.saturating_add(1);
-        Ok(self.revision)
-    }
-
-    /// Extracts every embedded [`EntityRef`] referenced by `EntityEmbed` blocks in document order.
-    pub fn embedded_entities(&self) -> Vec<EntityRef> {
-        let mut refs = Vec::new();
-        for block in &self.blocks {
-            if let BlockKind::EntityEmbed { target, .. } = &block.kind {
-                refs.push(target.clone());
-            }
-        }
-        refs
-    }
-
-    /// Deterministically renders the structured document into human-readable Markdown.
-    pub fn render_markdown(&self) -> String {
-        let mut sections = Vec::with_capacity(self.blocks.len() + 1);
-        sections.push(format!("# {}", self.title));
-        for block in &self.blocks {
-            sections.push(block.kind.render_markdown());
-        }
-        sections.join("\n\n")
-    }
-}
-
-fn apply_single_op(blocks: &mut Vec<Block>, op: &PatchOp) -> Result<(), SchemaError> {
-    match op {
-        PatchOp::InsertAfter {
-            after_block_id,
-            block,
-        } => {
-            validate_entity_id(&block.id)?;
-            block.kind.validate()?;
-            if blocks.iter().any(|existing| existing.id == block.id) {
-                return Err(SchemaError::DuplicateBlockId(block.id.clone()));
-            }
-            match after_block_id {
-                None => blocks.insert(0, block.clone()),
-                Some(anchor) => {
-                    let Some(pos) = blocks.iter().position(|b| &b.id == anchor) else {
-                        return Err(SchemaError::BlockNotFound(anchor.clone()));
-                    };
-                    blocks.insert(pos + 1, block.clone());
-                }
-            }
-            Ok(())
-        }
-        PatchOp::ReplaceBlock { block_id, kind } => {
-            kind.validate()?;
-            let Some(slot) = blocks.iter_mut().find(|b| &b.id == block_id) else {
-                return Err(SchemaError::BlockNotFound(block_id.clone()));
-            };
-            slot.kind = kind.clone();
-            Ok(())
-        }
-        PatchOp::ToggleChecklist { block_id, checked } => {
-            let Some(slot) = blocks.iter_mut().find(|b| &b.id == block_id) else {
-                return Err(SchemaError::BlockNotFound(block_id.clone()));
-            };
-            match &mut slot.kind {
-                BlockKind::ChecklistItem { checked: flag, .. } => {
-                    *flag = *checked;
-                    Ok(())
-                }
-                _ => Err(SchemaError::NotChecklistBlock(block_id.clone())),
-            }
-        }
-        PatchOp::DeleteBlock { block_id } => {
-            let Some(pos) = blocks.iter().position(|b| &b.id == block_id) else {
-                return Err(SchemaError::BlockNotFound(block_id.clone()));
-            };
-            blocks.remove(pos);
-            Ok(())
-        }
-    }
-}
-
-/// Visual priority for an interactive card action button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionStyle {
-    Primary,
-    Secondary,
-    Danger,
-}
-
-/// Structured action button attached to an interactive IM/workspace card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardAction {
-    pub id: String,
-    pub label: String,
-    pub style: ActionStyle,
-    pub action_name: String,
-    pub requires_confirmation: bool,
-}
-
-/// Domain-specific payload for an Agent-Native interactive card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CardPayload {
-    ApprovalRequest {
-        approval_ref: EntityRef,
-        action: String,
-        risk_tier: String,
-        params_digest: String,
-        principal_id: String,
-        expires_at: DateTime<Utc>,
-    },
-    SopProgress {
-        run_ref: EntityRef,
-        sop_ref: EntityRef,
-        completed_steps: u32,
-        total_steps: u32,
-        suspended_step: Option<String>,
-    },
-    AgentProposal {
-        target_doc: EntityRef,
-        base_revision: u64,
-        op_count: usize,
-        rationale: String,
-    },
-}
-
-/// Typed interactive card exchanged in chat streams and desktop workspace feeds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InteractiveCard {
-    pub card_id: String,
-    pub title: String,
-    pub summary: String,
-    pub created_at: DateTime<Utc>,
-    pub payload: CardPayload,
-    pub actions: Vec<CardAction>,
-}
-
-impl InteractiveCard {
-    /// Validates card metadata, unique action identifiers, and payload invariants.
-    pub fn validate(&self) -> Result<(), SchemaError> {
-        validate_entity_id(&self.card_id)?;
-        if self.title.trim().is_empty() {
-            return Err(SchemaError::InvalidCard("title must not be empty".into()));
-        }
-        let mut action_ids = BTreeSet::new();
-        for action in &self.actions {
-            validate_entity_id(&action.id)?;
-            if action.label.trim().is_empty() || action.action_name.trim().is_empty() {
-                return Err(SchemaError::InvalidCard(
-                    "card action label and action_name must not be empty".into(),
-                ));
-            }
-            if !action_ids.insert(action.id.as_str()) {
-                let id = &action.id;
-                return Err(SchemaError::InvalidCard(format!(
-                    "duplicate card action id '{id}'"
-                )));
-            }
-        }
-        match &self.payload {
-            CardPayload::ApprovalRequest {
-                approval_ref,
-                action,
-                params_digest,
-                principal_id,
-                ..
-            } => {
-                if approval_ref.kind != EntityKind::Approval {
-                    return Err(SchemaError::InvalidCard(
-                        "approval_ref must have entity kind 'approval'".into(),
-                    ));
-                }
-                validate_entity_id(&approval_ref.id)?;
-                if action.trim().is_empty()
-                    || params_digest.trim().is_empty()
-                    || principal_id.trim().is_empty()
-                {
-                    return Err(SchemaError::InvalidCard(
-                        "approval card fields must not be empty".into(),
-                    ));
-                }
-            }
-            CardPayload::SopProgress {
-                run_ref,
-                sop_ref,
-                completed_steps,
-                total_steps,
-                ..
-            } => {
-                if run_ref.kind != EntityKind::SopRun || sop_ref.kind != EntityKind::Sop {
-                    return Err(SchemaError::InvalidCard(
-                        "sop progress card must reference sop_run and sop entities".into(),
-                    ));
-                }
-                validate_entity_id(&run_ref.id)?;
-                validate_entity_id(&sop_ref.id)?;
-                if *total_steps == 0 || completed_steps > total_steps {
-                    return Err(SchemaError::InvalidCard(
-                        "completed_steps must not exceed non-zero total_steps".into(),
-                    ));
-                }
-            }
-            CardPayload::AgentProposal {
-                target_doc,
-                op_count,
-                rationale,
-                ..
-            } => {
-                if target_doc.kind != EntityKind::Document {
-                    return Err(SchemaError::InvalidCard(
-                        "target_doc must have entity kind 'document'".into(),
-                    ));
-                }
-                validate_entity_id(&target_doc.id)?;
-                if *op_count == 0 || rationale.trim().is_empty() {
-                    return Err(SchemaError::InvalidCard(
-                        "agent proposal must include at least one op and a rationale".into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
+pub use card::{ActionStyle, CardAction, CardPayload, InteractiveCard, VALID_RISK_TIERS};
+pub use document::{Block, BlockKind, CalloutTone, Document, DocumentPatch, PatchOp};
+pub use entity::{validate_entity_id, EntityKind, EntityRef, ENTITY_URI_SCHEME, MAX_ENTITY_ID_LEN};
+pub use error::SchemaError;
+pub use graph::WorkspaceGraph;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use chrono::Duration;
+    use std::collections::BTreeSet;
+
+    use chrono::{Duration, Utc};
 
     use super::*;
 
@@ -563,18 +88,163 @@ mod tests {
         assert_eq!(parsed.id, "run-2026-001");
         assert_eq!(parsed.to_uri(), "workgraph://sop_run/run-2026-001");
 
-        let bad_scheme = EntityRef::parse_uri("https://example.com/doc/1");
-        assert_eq!(bad_scheme, Err(SchemaError::InvalidScheme));
+        let card_ref: EntityRef = "workgraph://card/card-1".parse().unwrap();
+        assert_eq!(card_ref.kind, EntityKind::Card);
+        assert_eq!(card_ref.to_string(), "workgraph://card/card-1");
 
-        let bad_kind = EntityRef::parse_uri("workgraph://unknown/abc");
-        let expected_kind = Err(SchemaError::UnknownEntityKind("unknown".into()));
-        assert_eq!(bad_kind, expected_kind);
+        assert_eq!(
+            EntityRef::parse_uri("https://example.com/doc/1"),
+            Err(SchemaError::InvalidScheme)
+        );
+        assert_eq!(
+            EntityRef::parse_uri("workgraph://unknown/abc"),
+            Err(SchemaError::UnknownEntityKind("unknown".into()))
+        );
+        assert!(matches!(
+            EntityRef::parse_uri("workgraph://document/a..b"),
+            Err(SchemaError::InvalidEntityId(_))
+        ));
+        assert_eq!(
+            EntityRef::parse_uri("workgraph://document/a/b"),
+            Err(SchemaError::MalformedUri)
+        );
+    }
 
-        let traversal = EntityRef::parse_uri("workgraph://document/a..b");
-        assert!(matches!(traversal, Err(SchemaError::InvalidEntityId(_))));
+    #[test]
+    fn entity_id_rejects_dots_and_windows_reserved_names() {
+        for bad in [
+            "", ".doc", "doc.", "a.b.", "a..b", "Doc1", "doc 1", "doc\n1", "con", "prn", "aux",
+            "nul", "com1", "com9", "lpt1", "lpt9", "con.txt", "nul.json", "com3.log", "lpt7.bak",
+        ] {
+            assert!(
+                matches!(
+                    validate_entity_id(bad),
+                    Err(SchemaError::InvalidEntityId(_))
+                ),
+                "expected '{bad}' to be rejected"
+            );
+        }
 
-        let extra_slash = EntityRef::parse_uri("workgraph://document/a/b");
-        assert_eq!(extra_slash, Err(SchemaError::MalformedUri));
+        let too_long = "a".repeat(MAX_ENTITY_ID_LEN + 1);
+        assert!(matches!(
+            validate_entity_id(&too_long),
+            Err(SchemaError::InvalidEntityId(_))
+        ));
+
+        for good in [
+            "doc-1", "doc_1.v2", "console", "com10", "lpt0", "b1", "0-abc",
+        ] {
+            assert!(
+                validate_entity_id(good).is_ok(),
+                "expected '{good}' to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn document_new_rejects_invalid_titles_and_duplicate_blocks() {
+        for bad_title in ["", "   ", "\t", "Line 1\nLine 2", "Line 1\rLine 2", "bad\0"] {
+            let res = Document::new("doc-1", bad_title, Vec::new());
+            assert!(
+                matches!(res, Err(SchemaError::InvalidTitle(_))),
+                "expected title {bad_title:?} to fail"
+            );
+        }
+
+        let b1 = Block::new("dup", BlockKind::Paragraph { text: "one".into() }).unwrap();
+        let b2 = Block::new("dup", BlockKind::Paragraph { text: "two".into() }).unwrap();
+        assert_eq!(
+            Document::new("doc-1", "Valid Title", vec![b1, b2]),
+            Err(SchemaError::DuplicateBlockId("dup".into()))
+        );
+    }
+
+    #[test]
+    fn document_validate_rejects_tampered_deserialized_doc() {
+        let mut doc = Document::new("doc-1", "Valid", Vec::new()).unwrap();
+        doc.revision = 0;
+        assert!(matches!(
+            doc.validate(),
+            Err(SchemaError::InvalidDocument(_))
+        ));
+
+        doc.revision = 1;
+        doc.doc_ref = EntityRef::new(EntityKind::Task, "task-1").unwrap();
+        assert!(matches!(
+            doc.validate(),
+            Err(SchemaError::InvalidDocument(_))
+        ));
+    }
+
+    #[test]
+    fn block_kind_validate_enforces_single_line_and_safe_code_fence_language() {
+        assert_eq!(
+            BlockKind::Heading {
+                level: 0,
+                text: "Bad".into(),
+            }
+            .validate(),
+            Err(SchemaError::InvalidHeadingLevel(0))
+        );
+        assert_eq!(
+            BlockKind::Heading {
+                level: 7,
+                text: "Bad".into(),
+            }
+            .validate(),
+            Err(SchemaError::InvalidHeadingLevel(7))
+        );
+        assert!(matches!(
+            BlockKind::Heading {
+                level: 2,
+                text: "Line 1\nLine 2".into(),
+            }
+            .validate(),
+            Err(SchemaError::InvalidBlock(_))
+        ));
+        assert!(matches!(
+            BlockKind::ChecklistItem {
+                checked: false,
+                text: "Task\nInjected".into(),
+            }
+            .validate(),
+            Err(SchemaError::InvalidBlock(_))
+        ));
+        assert!(matches!(
+            BlockKind::EntityEmbed {
+                target: EntityRef::new(EntityKind::SopRun, "run-1").unwrap(),
+                caption: "Line 1\nLine 2".into(),
+            }
+            .validate(),
+            Err(SchemaError::InvalidBlock(_))
+        ));
+
+        for bad_lang in ["rust extra", "rs`injected", "rust\nsh", "rs\tfoo"] {
+            assert!(
+                matches!(
+                    BlockKind::CodeFence {
+                        language: bad_lang.into(),
+                        code: "let x = 1;".into(),
+                    }
+                    .validate(),
+                    Err(SchemaError::InvalidBlock(_))
+                ),
+                "expected language {bad_lang:?} to be rejected"
+            );
+        }
+
+        assert!(BlockKind::CodeFence {
+            language: String::new(),
+            code: "plain".into(),
+        }
+        .validate()
+        .is_ok());
+        assert!(BlockKind::CodeFence {
+            language: "c++".into(),
+            code: "int main() {}".into(),
+        }
+        .validate()
+        .is_ok());
     }
 
     #[test]
@@ -646,9 +316,8 @@ mod tests {
         assert!(md.contains("> [!NOTE] Route prefix 198.51.100.0/24 healthy."));
 
         // Stale revision must be rejected without mutating state.
-        let stale = doc.apply_patch(&patch);
         assert_eq!(
-            stale,
+            doc.apply_patch(&patch),
             Err(SchemaError::RevisionConflict {
                 expected: 1,
                 actual: 2,
@@ -669,16 +338,394 @@ mod tests {
                 },
             ],
         };
-        let err = doc.apply_patch(&failing_batch);
-        assert_eq!(err, Err(SchemaError::BlockNotFound("missing-block".into())));
+        assert_eq!(
+            doc.apply_patch(&failing_batch),
+            Err(SchemaError::BlockNotFound("missing-block".into()))
+        );
         assert_eq!(doc.revision, 2);
         assert_eq!(doc.blocks.len(), 4);
     }
 
     #[test]
-    fn validates_interactive_cards_and_rejects_inconsistent_payloads() {
+    fn document_patch_rejects_empty_ops_blank_metadata_and_revision_overflow() {
+        let mut doc = Document::new(
+            "inc-99",
+            "Overflow Check",
+            vec![Block::new(
+                "b1",
+                BlockKind::Paragraph {
+                    text: "hello".into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let empty_ops = DocumentPatch {
+            expected_revision: 1,
+            author: "alice@example.com".into(),
+            summary: "Nothing".into(),
+            ops: Vec::new(),
+        };
+        assert_eq!(doc.apply_patch(&empty_ops), Err(SchemaError::EmptyPatch));
+
+        let blank_author = DocumentPatch {
+            expected_revision: 1,
+            author: "   ".into(),
+            summary: "Valid summary".into(),
+            ops: vec![PatchOp::DeleteBlock {
+                block_id: "b1".into(),
+            }],
+        };
+        assert!(matches!(
+            doc.apply_patch(&blank_author),
+            Err(SchemaError::InvalidPatch(_))
+        ));
+
+        let blank_summary = DocumentPatch {
+            expected_revision: 1,
+            author: "alice@example.com".into(),
+            summary: "\t ".into(),
+            ops: vec![PatchOp::DeleteBlock {
+                block_id: "b1".into(),
+            }],
+        };
+        assert!(matches!(
+            doc.apply_patch(&blank_summary),
+            Err(SchemaError::InvalidPatch(_))
+        ));
+
+        doc.revision = u64::MAX;
+        let overflow_patch = DocumentPatch {
+            expected_revision: u64::MAX,
+            author: "alice@example.com".into(),
+            summary: "Attempt revision overflow".into(),
+            ops: vec![PatchOp::DeleteBlock {
+                block_id: "b1".into(),
+            }],
+        };
+        assert_eq!(
+            doc.apply_patch(&overflow_patch),
+            Err(SchemaError::RevisionOverflow)
+        );
+        assert_eq!(doc.revision, u64::MAX);
+        assert_eq!(doc.blocks.len(), 1);
+    }
+
+    #[test]
+    fn code_fence_dynamically_computes_backtick_fence_length_and_round_trips() {
+        let nested_markdown = "```rust\nfn main() {}\n```\n````\ninner four\n````";
+        let doc = Document::new(
+            "code-doc",
+            "Nested Fences",
+            vec![
+                Block::new(
+                    "c1",
+                    BlockKind::CodeFence {
+                        language: "markdown".into(),
+                        code: nested_markdown.into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "c2",
+                    BlockKind::CodeFence {
+                        language: String::new(),
+                        code: String::new(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let rendered = doc.render_markdown();
+        // Inner code has a run of 4 backticks, so outer fence MUST use 5 backticks.
+        assert!(rendered.contains("`````markdown\n"));
+        assert!(rendered.contains("\n`````"));
+
+        let reparsed = Document::from_markdown("code-doc", &rendered).unwrap();
+        assert_eq!(reparsed.blocks.len(), 2);
+        assert_eq!(reparsed.blocks[0].kind, doc.blocks[0].kind);
+        assert_eq!(reparsed.blocks[1].kind, doc.blocks[1].kind);
+        assert_eq!(reparsed.render_markdown(), rendered);
+    }
+
+    #[test]
+    fn multiline_callout_rendering_and_gfm_parsing_round_trip() {
+        let doc = Document::new(
+            "callout-doc",
+            "Callout Rendering",
+            vec![
+                Block::new(
+                    "k1",
+                    BlockKind::Callout {
+                        tone: CalloutTone::Info,
+                        text: "first line\nsecond line".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "k2",
+                    BlockKind::Callout {
+                        tone: CalloutTone::Warning,
+                        text: "line one\n\nline three".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "k3",
+                    BlockKind::Callout {
+                        tone: CalloutTone::Critical,
+                        text: "single line critical".into(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let md = doc.render_markdown();
+        assert!(md.contains("> [!NOTE] first line\n> second line"));
+        assert!(md.contains("> [!WARNING] line one\n>\n> line three"));
+        assert!(md.contains("> [!CAUTION] single line critical"));
+
+        let reparsed = Document::from_markdown("callout-doc", &md).unwrap();
+        assert_eq!(reparsed.blocks[0].kind, doc.blocks[0].kind);
+        assert_eq!(reparsed.blocks[1].kind, doc.blocks[1].kind);
+        assert_eq!(reparsed.blocks[2].kind, doc.blocks[2].kind);
+        assert_eq!(reparsed.render_markdown(), md);
+
+        // Standard GFM style with tag on its own first line also parses cleanly.
+        let gfm = "# GFM Alert\n\n> [!WARNING]\n> Line A\n> Line B";
+        let gfm_doc = Document::from_markdown("gfm-doc", gfm).unwrap();
+        assert_eq!(
+            gfm_doc.blocks[0].kind,
+            BlockKind::Callout {
+                tone: CalloutTone::Warning,
+                text: "Line A\nLine B".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn entity_embed_caption_escapes_markdown_link_injection_and_round_trips() {
+        let target = EntityRef::new(EntityKind::SopRun, "run-77").unwrap();
+        let injected_caption = "Click [here](https://evil.example) \\ (safe)";
+        let doc = Document::new(
+            "embed-doc",
+            "Safe Embeds",
+            vec![Block::new(
+                "e1",
+                BlockKind::EntityEmbed {
+                    target: target.clone(),
+                    caption: injected_caption.into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let md = doc.render_markdown();
+        // Brackets and parentheses inside caption must be escaped so target URI stays intact.
+        assert!(md.contains(
+            "> Embedded [Click \\[here\\]\\(https://evil.example\\) \\\\ \\(safe\\)](workgraph://sop_run/run-77)"
+        ));
+
+        let reparsed = Document::from_markdown("embed-doc", &md).unwrap();
+        assert_eq!(
+            reparsed.blocks[0].kind,
+            BlockKind::EntityEmbed {
+                target,
+                caption: injected_caption.into(),
+            }
+        );
+        assert_eq!(reparsed.render_markdown(), md);
+    }
+
+    #[test]
+    fn from_markdown_full_bidirectional_round_trip_without_anchors() {
+        let run_ref = EntityRef::new(EntityKind::SopRun, "run-500").unwrap();
+        let doc = Document::new(
+            "full-doc",
+            "Full Dual Representation",
+            vec![
+                Block::new(
+                    "h2",
+                    BlockKind::Heading {
+                        level: 2,
+                        text: "Overview".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "p1",
+                    BlockKind::Paragraph {
+                        text: "First line of paragraph.\nSecond wrapped line.".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "c1",
+                    BlockKind::ChecklistItem {
+                        checked: false,
+                        text: "Run read-only probe".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "c2",
+                    BlockKind::ChecklistItem {
+                        checked: true,
+                        text: "Verify route 198.51.100.0/24".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "code1",
+                    BlockKind::CodeFence {
+                        language: "bash".into(),
+                        code: "echo ```fence```".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "cal1",
+                    BlockKind::Callout {
+                        tone: CalloutTone::Critical,
+                        text: "Require Ed25519 consent.\nNever auto-approve.".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "emb1",
+                    BlockKind::EntityEmbed {
+                        target: run_ref,
+                        caption: "Run Trace (Primary)".into(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let rendered = doc.render_markdown();
+        let reparsed = Document::from_markdown("full-doc", &rendered).unwrap();
+
+        assert_eq!(reparsed.doc_ref, doc.doc_ref);
+        assert_eq!(reparsed.title, doc.title);
+        assert_eq!(reparsed.revision, 1);
+
+        let orig_kinds: Vec<&BlockKind> = doc.blocks.iter().map(|b| &b.kind).collect();
+        let reparsed_kinds: Vec<&BlockKind> = reparsed.blocks.iter().map(|b| &b.kind).collect();
+        assert_eq!(reparsed_kinds, orig_kinds);
+
+        let ids: Vec<&str> = reparsed.blocks.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "b2", "b3", "b4", "b5", "b6", "b7"]);
+        assert_eq!(reparsed.render_markdown(), rendered);
+    }
+
+    #[test]
+    fn from_markdown_preserves_block_anchor_ids_and_avoids_auto_id_collisions() {
+        let doc = Document::new(
+            "anchored-doc",
+            "Anchored Doc",
+            vec![
+                Block::new(
+                    "heading-summary",
+                    BlockKind::Heading {
+                        level: 2,
+                        text: "Summary".into(),
+                    },
+                )
+                .unwrap(),
+                Block::new(
+                    "check-route",
+                    BlockKind::ChecklistItem {
+                        checked: true,
+                        text: "Verified 203.0.113.0/24".into(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let anchored_md = doc.render_markdown_with_anchors();
+        let exact = Document::from_markdown("anchored-doc", &anchored_md).unwrap();
+        assert_eq!(exact, doc);
+
+        // Explicit anchor `b1` on second block must not collide with auto-ID for first block.
+        let mixed = "# Mixed Anchors\n\nFirst paragraph\n\n<!-- wg:block:b1 -->\nSecond paragraph";
+        let mixed_doc = Document::from_markdown("mixed-doc", mixed).unwrap();
+        assert_eq!(mixed_doc.blocks[0].id, "b2");
+        assert_eq!(mixed_doc.blocks[1].id, "b1");
+
+        // Duplicate, invalid, consecutive, and dangling anchors fail closed.
+        let dup = "# Dup\n\n<!-- wg:block:same -->\nOne\n\n<!-- wg:block:same -->\nTwo";
+        assert_eq!(
+            Document::from_markdown("d1", dup),
+            Err(SchemaError::DuplicateBlockId("same".into()))
+        );
+
+        let bad_anchor = "# Bad\n\n<!-- wg:block:con -->\nOne";
+        assert!(matches!(
+            Document::from_markdown("d2", bad_anchor),
+            Err(SchemaError::InvalidEntityId(_))
+        ));
+
+        let consecutive = "# Bad\n\n<!-- wg:block:a1 -->\n<!-- wg:block:a2 -->\nOne";
+        assert!(matches!(
+            Document::from_markdown("d3", consecutive),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+
+        let dangling = "# Bad\n\nOne\n\n<!-- wg:block:a1 -->";
+        assert!(matches!(
+            Document::from_markdown("d4", dangling),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+    }
+
+    #[test]
+    fn from_markdown_rejects_malformed_inputs_and_accepts_crlf() {
+        assert!(matches!(
+            Document::from_markdown("d1", ""),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+        assert!(matches!(
+            Document::from_markdown("d1", "## Missing H1\n\nBody"),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+        assert!(matches!(
+            Document::from_markdown("d1", "# Title\n\n```rust\nfn unclosed() {}"),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+        assert_eq!(
+            Document::from_markdown("d1", "# Title\n\n> Embedded [Bad](https://example.com/x)"),
+            Err(SchemaError::InvalidScheme)
+        );
+        assert!(matches!(
+            Document::from_markdown("d1", "# Title\rBare CR"),
+            Err(SchemaError::InvalidMarkdown(_))
+        ));
+
+        let crlf = "# Windows File\r\n\r\n- [X] Done item\r\n";
+        let doc = Document::from_markdown("win-doc", crlf).unwrap();
+        assert_eq!(doc.title, "Windows File");
+        assert_eq!(
+            doc.blocks[0].kind,
+            BlockKind::ChecklistItem {
+                checked: true,
+                text: "Done item".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn interactive_card_approval_request_validates_risk_tier_hex_digest_and_expiry() {
         let now = Utc::now();
-        let card = InteractiveCard {
+        let make_card = |risk_tier: &str, digest: &str, expires_at| InteractiveCard {
             card_id: "card-approval-1".into(),
             title: "Approve Split-Tunnel Repair".into(),
             summary: "Agent requested L2 action local.net.repair".into(),
@@ -686,15 +733,147 @@ mod tests {
             payload: CardPayload::ApprovalRequest {
                 approval_ref: EntityRef::new(EntityKind::Approval, "req-9").unwrap(),
                 action: "local.net.repair".into(),
+                risk_tier: risk_tier.into(),
+                params_digest: digest.into(),
+                principal_id: "alice@example.com".into(),
+                expires_at,
+            },
+            actions: vec![CardAction {
+                id: "approve".into(),
+                label: "Approve Once".into(),
+                style: ActionStyle::Primary,
+                action_name: "cordon.consent.approve".into(),
+                requires_confirmation: true,
+            }],
+        };
+
+        for tier in VALID_RISK_TIERS {
+            let valid = make_card(tier, "abc123def456", now + Duration::seconds(60));
+            assert!(valid.validate().is_ok(), "tier {tier} should be valid");
+        }
+
+        // Invalid risk tier rejected.
+        assert!(matches!(
+            make_card("l9_unknown", "abc123def456", now + Duration::seconds(60)).validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+
+        // Non-hex, whitespace, and control chars in params_digest rejected.
+        for bad_digest in ["", "not-hex!", "abc123 def", "abc123\n"] {
+            assert!(
+                matches!(
+                    make_card("l2_human_consent", bad_digest, now + Duration::seconds(60))
+                        .validate(),
+                    Err(SchemaError::InvalidCard(_))
+                ),
+                "digest {bad_digest:?} should be rejected"
+            );
+        }
+
+        // Expiry at or before created_at rejected.
+        assert!(matches!(
+            make_card("l2_human_consent", "abc123def456", now).validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+        assert!(matches!(
+            make_card(
+                "l2_human_consent",
+                "abc123def456",
+                now - Duration::seconds(5)
+            )
+            .validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+    }
+
+    #[test]
+    fn interactive_card_agent_proposal_and_sop_progress_invariants() {
+        let now = Utc::now();
+
+        let bad_rev_proposal = InteractiveCard {
+            card_id: "card-prop-1".into(),
+            title: "Proposed Edit".into(),
+            summary: "Zero base revision".into(),
+            created_at: now,
+            payload: CardPayload::AgentProposal {
+                target_doc: EntityRef::new(EntityKind::Document, "doc-1").unwrap(),
+                base_revision: 0,
+                op_count: 1,
+                rationale: "Fix checklist".into(),
+            },
+            actions: Vec::new(),
+        };
+        assert!(matches!(
+            bad_rev_proposal.validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+
+        let good_proposal = InteractiveCard {
+            payload: CardPayload::AgentProposal {
+                target_doc: EntityRef::new(EntityKind::Document, "doc-1").unwrap(),
+                base_revision: 1,
+                op_count: 2,
+                rationale: "Update verification status".into(),
+            },
+            ..bad_rev_proposal
+        };
+        assert!(good_proposal.validate().is_ok());
+
+        let blank_suspended = InteractiveCard {
+            card_id: "card-sop-1".into(),
+            title: "SOP Progress".into(),
+            summary: "Blank suspended step".into(),
+            created_at: now,
+            payload: CardPayload::SopProgress {
+                run_ref: EntityRef::new(EntityKind::SopRun, "run-1").unwrap(),
+                sop_ref: EntityRef::new(EntityKind::Sop, "sop-net").unwrap(),
+                completed_steps: 2,
+                total_steps: 4,
+                suspended_step: Some("   ".into()),
+            },
+            actions: Vec::new(),
+        };
+        assert!(matches!(
+            blank_suspended.validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+
+        let overflow_steps = InteractiveCard {
+            payload: CardPayload::SopProgress {
+                run_ref: EntityRef::new(EntityKind::SopRun, "run-1").unwrap(),
+                sop_ref: EntityRef::new(EntityKind::Sop, "sop-net").unwrap(),
+                completed_steps: 5,
+                total_steps: 3,
+                suspended_step: None,
+            },
+            ..blank_suspended
+        };
+        assert!(matches!(
+            overflow_steps.validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+    }
+
+    #[test]
+    fn interactive_card_json_round_trip_and_duplicate_actions() {
+        let now = Utc::now();
+        let card = InteractiveCard {
+            card_id: "card-dup-test".into(),
+            title: "Approve Action".into(),
+            summary: "Summary".into(),
+            created_at: now,
+            payload: CardPayload::ApprovalRequest {
+                approval_ref: EntityRef::new(EntityKind::Approval, "req-1").unwrap(),
+                action: "local.net.repair".into(),
                 risk_tier: "l2_human_consent".into(),
-                params_digest: "abc123def456".into(),
+                params_digest: "deadbeef01234567".into(),
                 principal_id: "alice@example.com".into(),
                 expires_at: now + Duration::seconds(120),
             },
             actions: vec![
                 CardAction {
                     id: "approve".into(),
-                    label: "Approve Once".into(),
+                    label: "Approve".into(),
                     style: ActionStyle::Primary,
                     action_name: "cordon.consent.approve".into(),
                     requires_confirmation: true,
@@ -714,21 +893,309 @@ mod tests {
         let restored: InteractiveCard = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, card);
 
-        let bad_progress = InteractiveCard {
-            card_id: "card-progress-bad".into(),
-            title: "SOP Progress".into(),
-            summary: "Invalid step counts".into(),
+        let mut dup_card = card;
+        dup_card.actions[1].id = "approve".into();
+        assert!(matches!(
+            dup_card.validate(),
+            Err(SchemaError::InvalidCard(_))
+        ));
+    }
+
+    #[test]
+    fn workspace_graph_indexes_document_embeds_and_card_backlinks() {
+        let now = Utc::now();
+        let run_ref = EntityRef::new(EntityKind::SopRun, "run-2026-001").unwrap();
+        let sop_ref = EntityRef::new(EntityKind::Sop, "sop-net").unwrap();
+        let approval_ref = EntityRef::new(EntityKind::Approval, "appr-1").unwrap();
+
+        let doc = Document::new(
+            "inc-42",
+            "Incident 42",
+            vec![Block::new(
+                "emb-1",
+                BlockKind::EntityEmbed {
+                    target: run_ref.clone(),
+                    caption: "Active Run".into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let progress_card = InteractiveCard {
+            card_id: "card-progress-42".into(),
+            title: "Run Paused".into(),
+            summary: "Awaiting confirmation".into(),
             created_at: now,
             payload: CardPayload::SopProgress {
-                run_ref: EntityRef::new(EntityKind::SopRun, "run-1").unwrap(),
-                sop_ref: EntityRef::new(EntityKind::Sop, "sop-net").unwrap(),
-                completed_steps: 5,
-                total_steps: 3,
+                run_ref: run_ref.clone(),
+                sop_ref: sop_ref.clone(),
+                completed_steps: 3,
+                total_steps: 5,
+                suspended_step: Some("human_confirm".into()),
+            },
+            actions: Vec::new(),
+        };
+
+        let approval_card = InteractiveCard {
+            card_id: "card-approval-42".into(),
+            title: "Approve Repair".into(),
+            summary: "L2 consent required".into(),
+            created_at: now,
+            payload: CardPayload::ApprovalRequest {
+                approval_ref: approval_ref.clone(),
+                action: "local.net.apply_split_route".into(),
+                risk_tier: "l2_human_consent".into(),
+                params_digest: "0123456789abcdef".into(),
+                principal_id: "alice@example.com".into(),
+                expires_at: now + Duration::seconds(60),
+            },
+            actions: Vec::new(),
+        };
+
+        let mut graph = WorkspaceGraph::new();
+        let doc_ref = graph.insert_document(doc).unwrap();
+        let progress_ref = graph.insert_card(progress_card).unwrap();
+        let approval_card_ref = graph.insert_card(approval_card).unwrap();
+
+        let proposal_card = InteractiveCard {
+            card_id: "card-proposal-42".into(),
+            title: "Agent Edit Proposal".into(),
+            summary: "Add resolution note".into(),
+            created_at: now,
+            payload: CardPayload::AgentProposal {
+                target_doc: doc_ref.clone(),
+                base_revision: 1,
+                op_count: 1,
+                rationale: "Record verified prefix".into(),
+            },
+            actions: Vec::new(),
+        };
+        let proposal_ref = graph.insert_card(proposal_card).unwrap();
+
+        assert_eq!(graph.document_count(), 1);
+        assert_eq!(graph.card_count(), 3);
+        assert!(graph.get_document(&doc_ref).is_some());
+        assert!(graph.get_card("card-progress-42").is_some());
+
+        // `run_ref` has backlinks from BOTH the incident document AND the SOP progress card.
+        assert_eq!(
+            graph.incoming_refs(&run_ref),
+            BTreeSet::from([doc_ref.clone(), progress_ref.clone()])
+        );
+        assert_eq!(
+            graph.outgoing_refs(&progress_ref),
+            BTreeSet::from([run_ref, sop_ref.clone()])
+        );
+        assert_eq!(
+            graph.incoming_refs(&sop_ref),
+            BTreeSet::from([progress_ref])
+        );
+        assert_eq!(
+            graph.incoming_refs(&approval_ref),
+            BTreeSet::from([approval_card_ref])
+        );
+        assert_eq!(
+            graph.incoming_refs(&doc_ref),
+            BTreeSet::from([proposal_ref])
+        );
+    }
+
+    #[test]
+    fn workspace_graph_apply_document_patch_updates_backlinks_atomically() {
+        let run_old = EntityRef::new(EntityKind::SopRun, "run-old").unwrap();
+        let run_new = EntityRef::new(EntityKind::SopRun, "run-new").unwrap();
+        let endpoint = EntityRef::new(EntityKind::Endpoint, "host-01").unwrap();
+
+        let doc = Document::new(
+            "inc-50",
+            "Patch Backlinks",
+            vec![Block::new(
+                "e1",
+                BlockKind::EntityEmbed {
+                    target: run_old.clone(),
+                    caption: "Initial Run".into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let mut graph = WorkspaceGraph::new();
+        let doc_ref = graph.insert_document(doc).unwrap();
+        assert_eq!(
+            graph.incoming_refs(&run_old),
+            BTreeSet::from([doc_ref.clone()])
+        );
+
+        // Patch replaces run_old with run_new and adds an endpoint embed.
+        let patch = DocumentPatch {
+            expected_revision: 1,
+            author: "ops-agent".into(),
+            summary: "Switch run embed and link endpoint".into(),
+            ops: vec![
+                PatchOp::ReplaceBlock {
+                    block_id: "e1".into(),
+                    kind: BlockKind::EntityEmbed {
+                        target: run_new.clone(),
+                        caption: "Retry Run".into(),
+                    },
+                },
+                PatchOp::InsertAfter {
+                    after_block_id: Some("e1".into()),
+                    block: Block::new(
+                        "e2",
+                        BlockKind::EntityEmbed {
+                            target: endpoint.clone(),
+                            caption: "Managed Host".into(),
+                        },
+                    )
+                    .unwrap(),
+                },
+            ],
+        };
+
+        let rev = graph.apply_document_patch(&doc_ref, &patch).unwrap();
+        assert_eq!(rev, 2);
+        assert!(graph.incoming_refs(&run_old).is_empty());
+        assert_eq!(
+            graph.incoming_refs(&run_new),
+            BTreeSet::from([doc_ref.clone()])
+        );
+        assert_eq!(
+            graph.incoming_refs(&endpoint),
+            BTreeSet::from([doc_ref.clone()])
+        );
+        assert_eq!(
+            graph.outgoing_refs(&doc_ref),
+            BTreeSet::from([run_new.clone(), endpoint.clone()])
+        );
+
+        // Stale patch leaves both document and reference index untouched.
+        assert_eq!(
+            graph.apply_document_patch(&doc_ref, &patch),
+            Err(SchemaError::RevisionConflict {
+                expected: 1,
+                actual: 2,
+            })
+        );
+        assert_eq!(
+            graph.outgoing_refs(&doc_ref),
+            BTreeSet::from([run_new, endpoint])
+        );
+    }
+
+    #[test]
+    fn workspace_graph_remove_and_missing_doc_cleanup() {
+        let run_ref = EntityRef::new(EntityKind::SopRun, "run-clean").unwrap();
+        let missing = EntityRef::new(EntityKind::Document, "missing-doc").unwrap();
+        let mut graph = WorkspaceGraph::new();
+
+        let dummy_patch = DocumentPatch {
+            expected_revision: 1,
+            author: "ops-agent".into(),
+            summary: "Patch missing".into(),
+            ops: vec![PatchOp::DeleteBlock {
+                block_id: "b1".into(),
+            }],
+        };
+        assert_eq!(
+            graph.apply_document_patch(&missing, &dummy_patch),
+            Err(SchemaError::DocumentNotFound(missing.to_uri()))
+        );
+
+        let doc = Document::new(
+            "inc-clean",
+            "Cleanup Doc",
+            vec![Block::new(
+                "e1",
+                BlockKind::EntityEmbed {
+                    target: run_ref.clone(),
+                    caption: "Run".into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let doc_ref = graph.insert_document(doc).unwrap();
+
+        let now = Utc::now();
+        let card = InteractiveCard {
+            card_id: "card-clean".into(),
+            title: "Progress".into(),
+            summary: "Active".into(),
+            created_at: now,
+            payload: CardPayload::SopProgress {
+                run_ref: run_ref.clone(),
+                sop_ref: EntityRef::new(EntityKind::Sop, "sop-1").unwrap(),
+                completed_steps: 1,
+                total_steps: 2,
                 suspended_step: None,
             },
             actions: Vec::new(),
         };
-        let bad_progress_res = bad_progress.validate();
-        assert!(matches!(bad_progress_res, Err(SchemaError::InvalidCard(_))));
+        let card_ref = graph.insert_card(card).unwrap();
+        assert_eq!(
+            graph.incoming_refs(&run_ref),
+            BTreeSet::from([doc_ref.clone(), card_ref])
+        );
+
+        assert!(graph.remove_document(&doc_ref).is_some());
+        assert_eq!(graph.incoming_refs(&run_ref).len(), 1);
+
+        assert!(graph.remove_card("card-clean").is_some());
+        assert!(graph.incoming_refs(&run_ref).is_empty());
+        assert_eq!(graph.document_count(), 0);
+        assert_eq!(graph.card_count(), 0);
+    }
+
+    #[test]
+    fn patch_insert_at_head_and_rejects_toggle_on_non_checklist_block() {
+        let mut doc = Document::new(
+            "inc-head",
+            "Head Insertion",
+            vec![Block::new(
+                "p1",
+                BlockKind::Paragraph {
+                    text: "Existing body".into(),
+                },
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let toggle_err = DocumentPatch {
+            expected_revision: 1,
+            author: "ops-agent".into(),
+            summary: "Wrong block type".into(),
+            ops: vec![PatchOp::ToggleChecklist {
+                block_id: "p1".into(),
+                checked: true,
+            }],
+        };
+        assert_eq!(
+            doc.apply_patch(&toggle_err),
+            Err(SchemaError::NotChecklistBlock("p1".into()))
+        );
+
+        let prepend = DocumentPatch {
+            expected_revision: 1,
+            author: "ops-agent".into(),
+            summary: "Insert heading at start".into(),
+            ops: vec![PatchOp::InsertAfter {
+                after_block_id: None,
+                block: Block::new(
+                    "h1",
+                    BlockKind::Heading {
+                        level: 2,
+                        text: "Preamble".into(),
+                    },
+                )
+                .unwrap(),
+            }],
+        };
+        assert_eq!(doc.apply_patch(&prepend).unwrap(), 2);
+        assert_eq!(doc.blocks[0].id, "h1");
+        assert_eq!(doc.blocks[1].id, "p1");
     }
 }
