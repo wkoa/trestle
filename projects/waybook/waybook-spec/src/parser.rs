@@ -710,13 +710,11 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
             if let Some(val) = trimmed.strip_prefix("- retry_max:") {
                 ensure_unique_meta(&id, trimmed, "retry_max", &mut seen_meta)?;
                 let cleaned = parse_step_meta_value(&id, trimmed, "retry_max", val)?;
-                retry_max = cleaned
-                    .parse::<u32>()
-                    .map_err(|_| SpecError::InvalidStep {
-                        step_id: id.clone(),
-                        field: "retry_max",
-                        detail: format!("expected non-negative integer, got '{cleaned}'"),
-                    })?;
+                retry_max = cleaned.parse::<u32>().map_err(|_| SpecError::InvalidStep {
+                    step_id: id.clone(),
+                    field: "retry_max",
+                    detail: format!("expected non-negative integer, got '{cleaned}'"),
+                })?;
                 saw_any_metadata = true;
                 continue;
             }
@@ -724,13 +722,11 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
             if let Some(val) = trimmed.strip_prefix("- retry_backoff_ms:") {
                 ensure_unique_meta(&id, trimmed, "retry_backoff_ms", &mut seen_meta)?;
                 let cleaned = parse_step_meta_value(&id, trimmed, "retry_backoff_ms", val)?;
-                retry_backoff_ms = cleaned
-                    .parse::<u64>()
-                    .map_err(|_| SpecError::InvalidStep {
-                        step_id: id.clone(),
-                        field: "retry_backoff_ms",
-                        detail: format!("expected non-negative integer, got '{cleaned}'"),
-                    })?;
+                retry_backoff_ms = cleaned.parse::<u64>().map_err(|_| SpecError::InvalidStep {
+                    step_id: id.clone(),
+                    field: "retry_backoff_ms",
+                    detail: format!("expected non-negative integer, got '{cleaned}'"),
+                })?;
                 saw_any_metadata = true;
                 continue;
             }
@@ -738,13 +734,11 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
             if let Some(val) = trimmed.strip_prefix("- timeout_ms:") {
                 ensure_unique_meta(&id, trimmed, "timeout_ms", &mut seen_meta)?;
                 let cleaned = parse_step_meta_value(&id, trimmed, "timeout_ms", val)?;
-                let parsed = cleaned
-                    .parse::<u64>()
-                    .map_err(|_| SpecError::InvalidStep {
-                        step_id: id.clone(),
-                        field: "timeout_ms",
-                        detail: format!("expected positive integer, got '{cleaned}'"),
-                    })?;
+                let parsed = cleaned.parse::<u64>().map_err(|_| SpecError::InvalidStep {
+                    step_id: id.clone(),
+                    field: "timeout_ms",
+                    detail: format!("expected positive integer, got '{cleaned}'"),
+                })?;
                 timeout_ms = Some(parsed);
                 saw_any_metadata = true;
                 continue;
