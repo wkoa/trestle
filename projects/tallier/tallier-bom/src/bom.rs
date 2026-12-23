@@ -258,7 +258,7 @@ where
 
         let bin_id = bin_account_for_sku(&sku_code);
         let on_hand_qty = ledger.balance_of(&bin_id).unwrap_or(0).max(0);
-        let mut uncovered = required_qty.saturating_sub(on_hand_qty);
+        let mut uncovered = required_qty.saturating_sub(on_hand_qty).max(0);
         let mut alternate_covered_qty: i64 = 0;
 
         if uncovered > 0 {
