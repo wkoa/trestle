@@ -49,7 +49,7 @@ clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
 futures-util = "0.3"
 hex = "0.4"
-hkdf = "0.12"
+hkdf = "0.13"
 ipnet = { version = "2.10", features = ["serde"] }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
