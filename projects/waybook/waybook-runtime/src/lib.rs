@@ -77,7 +77,7 @@ pub mod runner;
 pub mod types;
 
 pub use executor::{StepExecutionError, StepExecutionOutput, StepExecutor, StepInvocation};
-pub use runner::SopRunner;
+pub use runner::{evaluate_condition, schedule_matches_utc, SopRunner};
 pub use types::{
     ExecutionTrace, HumanDecision, RunCheckpoint, RunState, RuntimeError, StepOutcome, StepTrace,
 };
@@ -363,6 +363,7 @@ Apply fix.
             risk_tier: RiskTier::L0ReadOnly,
             allowed_tools: vec!["diag.check".into()],
             triggers: vec![],
+            schedule: None,
             escalation: None,
             steps: vec![SopStep {
                 id: "bad_det".into(),
@@ -370,6 +371,10 @@ Apply fix.
                 kind: StepKind::Deterministic,
                 obligation: Obligation::Must,
                 tool: Some("shell.exec".into()),
+                when: None,
+                retry_max: 0,
+                retry_backoff_ms: 0,
+                timeout_ms: None,
                 instructions: "Attempt unallowlisted deterministic tool.".into(),
             }],
         };
@@ -390,6 +395,7 @@ Apply fix.
             risk_tier: RiskTier::L0ReadOnly,
             allowed_tools: vec!["diag.check".into()],
             triggers: vec![],
+            schedule: None,
             escalation: None,
             steps: vec![SopStep {
                 id: "bad_agent".into(),
@@ -397,6 +403,10 @@ Apply fix.
                 kind: StepKind::Agentic,
                 obligation: Obligation::Must,
                 tool: Some("shell.exec".into()),
+                when: None,
+                retry_max: 0,
+                retry_backoff_ms: 0,
+                timeout_ms: None,
                 instructions: "Attempt unallowlisted agentic tool.".into(),
             }],
         };
@@ -608,5 +618,121 @@ Summarize run.
                 .unwrap_err(),
             RuntimeError::InvalidCheckpoint(99)
         );
+    }
+
+    #[tokio::test]
+    async fn evaluates_when_conditions_retries_and_timeouts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        use chrono::TimeZone;
+        use waybook_spec::CronSchedule;
+
+        struct FlakyExecutor {
+            attempts: AtomicU32,
+            shortfall: i64,
+            sleep_ms: u64,
+        }
+
+        #[async_trait]
+        impl StepExecutor for FlakyExecutor {
+            async fn run_tool(
+                &self,
+                _invocation: &StepInvocation,
+                tool: &str,
+                _input: &Value,
+            ) -> Result<StepExecutionOutput, StepExecutionError> {
+                if self.sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
+                }
+                if tool == "tallier.scan" {
+                    let prev = self.attempts.fetch_add(1, Ordering::SeqCst);
+                    if prev == 0 {
+                        return Err(StepExecutionError::ToolFailed("transient bus error".into()));
+                    }
+                    return Ok(json!({ "shortfall_count": self.shortfall }).into());
+                }
+                Ok(json!({ "drafted": true }).into())
+            }
+
+            async fn run_agent(
+                &self,
+                _invocation: &StepInvocation,
+                _step: &SopStep,
+                _context: &Value,
+            ) -> Result<StepExecutionOutput, StepExecutionError> {
+                Ok(json!({ "ok": true }).into())
+            }
+        }
+
+        let sop_md = r#"---
+id: sop-opc-watch
+title: "OPC Stock Watch"
+version: "1.0.0"
+owner: "@ops"
+review_cycle_days: 30
+schedule: "0 9 * * 1-5"
+allowed_tools: [tallier.scan, tallier.draft_po]
+---
+
+## Step scan: Scan Warehouse
+- kind: deterministic
+- obligation: MUST
+- tool: tallier.scan
+- retry_max: 2
+- retry_backoff_ms: 5
+- timeout_ms: 500
+
+Scan stock bins.
+
+## Step draft: Draft Purchase Order
+- kind: deterministic
+- obligation: MUST
+- tool: tallier.draft_po
+- when: scan.shortfall_count > 0
+
+Draft purchase order if any component is short.
+"#;
+        let spec = parse_sop(sop_md).unwrap();
+        let cron = CronSchedule::parse(spec.schedule.as_deref().unwrap()).unwrap();
+        let monday_9am = chrono::Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+        let sunday_9am = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        assert!(schedule_matches_utc(&cron, monday_9am));
+        assert!(!schedule_matches_utc(&cron, sunday_9am));
+
+        // Shortfall == 0: retry recovers on 2nd attempt, draft step is skipped!
+        let runner_zero = SopRunner::new(FlakyExecutor {
+            attempts: AtomicU32::new(0),
+            shortfall: 0,
+            sleep_ms: 0,
+        });
+        let (trace_zero, _) = runner_zero.start(&spec, json!({})).await.unwrap();
+        assert_eq!(trace_zero.state, RunState::Completed);
+        assert_eq!(trace_zero.steps[0].outcome, StepOutcome::Succeeded);
+        assert!(matches!(
+            trace_zero.steps[1].outcome,
+            StepOutcome::Skipped { .. }
+        ));
+
+        // Shortfall == 3: draft step executes!
+        let runner_short = SopRunner::new(FlakyExecutor {
+            attempts: AtomicU32::new(0),
+            shortfall: 3,
+            sleep_ms: 0,
+        });
+        let (trace_short, _) = runner_short.start(&spec, json!({})).await.unwrap();
+        assert_eq!(trace_short.state, RunState::Completed);
+        assert_eq!(trace_short.steps[1].outcome, StepOutcome::Succeeded);
+
+        // Timeout triggers failure and escalates.
+        let fast_timeout_md = sop_md.replace("timeout_ms: 500", "timeout_ms: 15");
+        let fast_spec = parse_sop(&fast_timeout_md).unwrap();
+        let slow_runner = SopRunner::new(FlakyExecutor {
+            attempts: AtomicU32::new(1),
+            shortfall: 0,
+            sleep_ms: 80,
+        });
+        let (timed_out, _) = slow_runner.start(&fast_spec, json!({})).await.unwrap();
+        assert!(matches!(timed_out.state, RunState::Escalated { .. }));
     }
 }

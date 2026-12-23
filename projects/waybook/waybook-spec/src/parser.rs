@@ -14,6 +14,7 @@ enum KnownKey {
     Owner,
     ReviewCycleDays,
     RiskTier,
+    Schedule,
     Escalation,
     AllowedTools,
     Triggers,
@@ -28,6 +29,7 @@ impl KnownKey {
             "owner" => Some(Self::Owner),
             "review_cycle_days" => Some(Self::ReviewCycleDays),
             "risk_tier" => Some(Self::RiskTier),
+            "schedule" => Some(Self::Schedule),
             "escalation" => Some(Self::Escalation),
             "allowed_tools" => Some(Self::AllowedTools),
             "triggers" => Some(Self::Triggers),
@@ -43,6 +45,7 @@ impl KnownKey {
             Self::Owner => "owner",
             Self::ReviewCycleDays => "review_cycle_days",
             Self::RiskTier => "risk_tier",
+            Self::Schedule => "schedule",
             Self::Escalation => "escalation",
             Self::AllowedTools => "allowed_tools",
             Self::Triggers => "triggers",
@@ -89,6 +92,7 @@ pub fn parse_sop(markdown: &str) -> Result<SopSpec, SpecError> {
         .cloned()
         .ok_or(SpecError::MissingField("allowed_tools"))?;
     let triggers = lists.get("triggers").cloned().unwrap_or_default();
+    let schedule = scalars.get("schedule").cloned();
     let escalation = scalars.get("escalation").cloned();
 
     let steps = parse_steps(body)?;
@@ -105,6 +109,7 @@ pub fn parse_sop(markdown: &str) -> Result<SopSpec, SpecError> {
         risk_tier,
         allowed_tools,
         triggers,
+        schedule,
         escalation,
         steps,
     };
@@ -608,6 +613,10 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
     let mut kind: Option<StepKind> = None;
     let mut obligation = Obligation::Must;
     let mut tool: Option<String> = None;
+    let mut when: Option<String> = None;
+    let mut retry_max: u32 = 0;
+    let mut retry_backoff_ms: u64 = 0;
+    let mut timeout_ms: Option<u64> = None;
     let mut seen_meta: BTreeSet<&'static str> = BTreeSet::new();
     let mut in_metadata = true;
     let mut saw_any_metadata = false;
@@ -683,6 +692,64 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
                 continue;
             }
 
+            if let Some(val) = trimmed.strip_prefix("- when:") {
+                ensure_unique_meta(&id, trimmed, "when", &mut seen_meta)?;
+                let cleaned = parse_step_meta_value(&id, trimmed, "when", val)?;
+                if cleaned.is_empty() {
+                    return Err(SpecError::InvalidStepMetadata {
+                        step_id: id,
+                        line: trimmed.to_string(),
+                        detail: "'- when:' value must not be empty".into(),
+                    });
+                }
+                when = Some(cleaned);
+                saw_any_metadata = true;
+                continue;
+            }
+
+            if let Some(val) = trimmed.strip_prefix("- retry_max:") {
+                ensure_unique_meta(&id, trimmed, "retry_max", &mut seen_meta)?;
+                let cleaned = parse_step_meta_value(&id, trimmed, "retry_max", val)?;
+                retry_max = cleaned
+                    .parse::<u32>()
+                    .map_err(|_| SpecError::InvalidStep {
+                        step_id: id.clone(),
+                        field: "retry_max",
+                        detail: format!("expected non-negative integer, got '{cleaned}'"),
+                    })?;
+                saw_any_metadata = true;
+                continue;
+            }
+
+            if let Some(val) = trimmed.strip_prefix("- retry_backoff_ms:") {
+                ensure_unique_meta(&id, trimmed, "retry_backoff_ms", &mut seen_meta)?;
+                let cleaned = parse_step_meta_value(&id, trimmed, "retry_backoff_ms", val)?;
+                retry_backoff_ms = cleaned
+                    .parse::<u64>()
+                    .map_err(|_| SpecError::InvalidStep {
+                        step_id: id.clone(),
+                        field: "retry_backoff_ms",
+                        detail: format!("expected non-negative integer, got '{cleaned}'"),
+                    })?;
+                saw_any_metadata = true;
+                continue;
+            }
+
+            if let Some(val) = trimmed.strip_prefix("- timeout_ms:") {
+                ensure_unique_meta(&id, trimmed, "timeout_ms", &mut seen_meta)?;
+                let cleaned = parse_step_meta_value(&id, trimmed, "timeout_ms", val)?;
+                let parsed = cleaned
+                    .parse::<u64>()
+                    .map_err(|_| SpecError::InvalidStep {
+                        step_id: id.clone(),
+                        field: "timeout_ms",
+                        detail: format!("expected positive integer, got '{cleaned}'"),
+                    })?;
+                timeout_ms = Some(parsed);
+                saw_any_metadata = true;
+                continue;
+            }
+
             if let Some(detail) = detect_malformed_metadata_line(trimmed, saw_any_metadata) {
                 return Err(SpecError::InvalidStepMetadata {
                     step_id: id,
@@ -713,6 +780,10 @@ fn build_step(id: String, title: String, lines: &[String]) -> Result<SopStep, Sp
         kind,
         obligation,
         tool,
+        when,
+        retry_max,
+        retry_backoff_ms,
+        timeout_ms,
         instructions: body_lines.join("\n").trim().to_string(),
     })
 }
@@ -772,7 +843,16 @@ fn detect_malformed_metadata_line(trimmed: &str, saw_any_metadata: bool) -> Opti
                     );
                 }
                 let lower = key.to_ascii_lowercase();
-                if matches!(lower.as_str(), "kind" | "obligation" | "tool") {
+                if matches!(
+                    lower.as_str(),
+                    "kind"
+                        | "obligation"
+                        | "tool"
+                        | "when"
+                        | "retry_max"
+                        | "retry_backoff_ms"
+                        | "timeout_ms"
+                ) {
                     if key != lower {
                         return Some(format!(
                             "metadata key '{key}' must be lowercase ('- {lower}:')"
@@ -783,7 +863,7 @@ fn detect_malformed_metadata_line(trimmed: &str, saw_any_metadata: bool) -> Opti
                     ));
                 }
                 return Some(format!(
-                    "unknown step metadata key '{key}'; allowed keys are 'kind', 'obligation', 'tool'"
+                    "unknown step metadata key '{key}'; allowed keys are 'kind', 'obligation', 'tool', 'when', 'retry_max', 'retry_backoff_ms', 'timeout_ms'"
                 ));
             }
         }
@@ -795,7 +875,17 @@ fn detect_malformed_metadata_line(trimmed: &str, saw_any_metadata: bool) -> Opti
         }
     } else if let Some((lhs, _)) = split_key_separator(trimmed) {
         let lower = lhs.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "kind" | "obligation" | "tool" | "tools") {
+        if matches!(
+            lower.as_str(),
+            "kind"
+                | "obligation"
+                | "tool"
+                | "tools"
+                | "when"
+                | "retry_max"
+                | "retry_backoff_ms"
+                | "timeout_ms"
+        ) {
             return Some(format!(
                 "step metadata directives must be prefixed with '- ' (e.g. '- {lower}: ...')"
             ));

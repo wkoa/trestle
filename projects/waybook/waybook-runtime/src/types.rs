@@ -13,6 +13,8 @@ use waybook_spec::{SpecError, StepKind};
 pub enum StepOutcome {
     /// Step completed without error.
     Succeeded,
+    /// Step was skipped because its `- when:` guard condition evaluated to `false`.
+    Skipped { condition: String },
     /// Mandatory (`MUST`) step failed and escalated the run.
     Failed { error: String },
     /// Non-mandatory (`SHOULD` / `MAY`) step failed; execution continued.

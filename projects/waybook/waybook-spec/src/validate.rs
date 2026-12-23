@@ -2,10 +2,21 @@
 
 use std::collections::BTreeSet;
 
+use crate::condition::StepCondition;
 use crate::model::{SopSpec, SpecError, StepKind};
+use crate::schedule::CronSchedule;
 
 /// Maximum permitted length of an SOP identifier or step identifier.
 pub const MAX_IDENTIFIER_LEN: usize = 64;
+
+/// Maximum number of retries permitted on a single step (`retry_max`).
+pub const MAX_RETRY_ATTEMPTS: u32 = 10;
+
+/// Maximum retry backoff duration in milliseconds (`retry_backoff_ms`).
+pub const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
+
+/// Maximum per-step execution timeout in milliseconds (`timeout_ms`, 1 hour).
+pub const MAX_STEP_TIMEOUT_MS: u64 = 3_600_000;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -118,6 +129,10 @@ pub fn validate_sop(spec: &SopSpec) -> Result<(), SpecError> {
         });
     }
 
+    if let Some(schedule) = &spec.schedule {
+        let _ = CronSchedule::parse(schedule)?;
+    }
+
     let mut allowed = BTreeSet::new();
     for tool in &spec.allowed_tools {
         if !is_valid_tool_name(tool) {
@@ -169,6 +184,13 @@ pub fn validate_sop(spec: &SopSpec) -> Result<(), SpecError> {
                         detail: "human_gate steps must not declare a tool".into(),
                     });
                 }
+                if step.retry_max > 0 || step.retry_backoff_ms > 0 || step.timeout_ms.is_some() {
+                    return Err(SpecError::InvalidStep {
+                        step_id: step.id.clone(),
+                        field: "retry_max",
+                        detail: "human_gate steps do not support retry or timeout settings".into(),
+                    });
+                }
             }
             StepKind::Deterministic => {
                 if step.tool.is_none() {
@@ -180,6 +202,33 @@ pub fn validate_sop(spec: &SopSpec) -> Result<(), SpecError> {
                 }
             }
             StepKind::Agentic => {}
+        }
+
+        if let Some(when_expr) = &step.when {
+            let _ = StepCondition::parse(&step.id, when_expr)?;
+        }
+        if step.retry_max > MAX_RETRY_ATTEMPTS {
+            return Err(SpecError::InvalidStep {
+                step_id: step.id.clone(),
+                field: "retry_max",
+                detail: format!("must not exceed {MAX_RETRY_ATTEMPTS}"),
+            });
+        }
+        if step.retry_backoff_ms > MAX_RETRY_BACKOFF_MS {
+            return Err(SpecError::InvalidStep {
+                step_id: step.id.clone(),
+                field: "retry_backoff_ms",
+                detail: format!("must not exceed {MAX_RETRY_BACKOFF_MS}"),
+            });
+        }
+        if let Some(timeout_ms) = step.timeout_ms {
+            if timeout_ms == 0 || timeout_ms > MAX_STEP_TIMEOUT_MS {
+                return Err(SpecError::InvalidStep {
+                    step_id: step.id.clone(),
+                    field: "timeout_ms",
+                    detail: format!("must be in 1..={MAX_STEP_TIMEOUT_MS}"),
+                });
+            }
         }
 
         if let Some(tool) = &step.tool {

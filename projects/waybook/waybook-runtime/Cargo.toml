@@ -1,6 +1,6 @@
 [package]
 name = "waybook-runtime"
-description = "Hybrid SOP execution runtime with serializable human-gate checkpoints and trace recording"
+description = "Hybrid SOP execution runtime with serializable human-gate checkpoints, conditions, retries, timeouts, and trace recording"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,8 +21,6 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 uuid.workspace = true
 waybook-spec.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true

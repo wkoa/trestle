@@ -3,16 +3,80 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
+use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use waybook_spec::{validate_sop, Obligation, SopSpec, SopStep, SpecError, StepKind};
+use waybook_spec::{
+    validate_sop, ConditionLiteral, ConditionOp, CronSchedule, Obligation, SopSpec, SopStep,
+    SpecError, StepCondition, StepKind,
+};
 
 use crate::executor::{StepExecutionError, StepExecutionOutput, StepExecutor, StepInvocation};
 use crate::types::{
     ExecutionTrace, HumanDecision, RunCheckpoint, RunState, RuntimeError, StepOutcome, StepTrace,
 };
+
+/// Returns `true` if `schedule` matches the UTC date/time `dt`.
+pub fn schedule_matches_utc(schedule: &CronSchedule, dt: DateTime<Utc>) -> bool {
+    schedule.matches_fields(
+        dt.minute(),
+        dt.hour(),
+        dt.day(),
+        dt.month(),
+        dt.weekday().num_days_from_sunday(),
+    )
+}
+
+/// Evaluates a parsed [`StepCondition`] against the current JSON execution `context`.
+pub fn evaluate_condition(cond: &StepCondition, context: &Value) -> bool {
+    let mut cursor = Some(context);
+    for segment in &cond.path {
+        cursor = cursor
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(segment));
+    }
+
+    match cond.op {
+        ConditionOp::Exists => {
+            matches!(cursor, Some(val) if !val.is_null() && *val != Value::Bool(false))
+        }
+        ConditionOp::Eq | ConditionOp::Ne => {
+            let Some(lit) = &cond.literal else {
+                return false;
+            };
+            let eq = match (cursor, lit) {
+                (None | Some(Value::Null), ConditionLiteral::Null) => true,
+                (Some(Value::String(s)), ConditionLiteral::Str(exp)) => s == exp,
+                (Some(Value::Bool(b)), ConditionLiteral::Bool(exp)) => b == exp,
+                (Some(Value::Number(n)), ConditionLiteral::Int(exp)) => n.as_i64() == Some(*exp),
+                _ => false,
+            };
+            if cond.op == ConditionOp::Eq {
+                eq
+            } else {
+                !eq
+            }
+        }
+        ConditionOp::Gt | ConditionOp::Ge | ConditionOp::Lt | ConditionOp::Le => {
+            let Some(ConditionLiteral::Int(rhs)) = cond.literal else {
+                return false;
+            };
+            let Some(lhs) = cursor.and_then(Value::as_i64) else {
+                return false;
+            };
+            match cond.op {
+                ConditionOp::Gt => lhs > rhs,
+                ConditionOp::Ge => lhs >= rhs,
+                ConditionOp::Lt => lhs < rhs,
+                ConditionOp::Le => lhs <= rhs,
+                _ => false,
+            }
+        }
+    }
+}
 
 /// Hybrid SOP execution engine supporting serializable suspend/resume checkpoints
 /// on `human_gate` steps.
@@ -181,6 +245,30 @@ impl<E: StepExecutor> SopRunner<E> {
 
         while cp.next_step_index < spec.steps.len() {
             let step = &spec.steps[cp.next_step_index];
+            if let Some(when_expr) = &step.when {
+                let cond = StepCondition::parse(&step.id, when_expr)?;
+                if !evaluate_condition(&cond, &cp.context) {
+                    let now = Utc::now();
+                    cp.steps.push(StepTrace {
+                        step_id: step.id.clone(),
+                        kind: step.kind,
+                        tool: step.tool.clone(),
+                        started_at: now,
+                        finished_at: now,
+                        outcome: StepOutcome::Skipped {
+                            condition: when_expr.clone(),
+                        },
+                        output: json!({ "skipped": true, "condition": when_expr }),
+                        human_intervened: false,
+                        intervention_note: None,
+                        audit_seq: None,
+                        audit_hash: None,
+                        consent_nonce: None,
+                    });
+                    cp.next_step_index += 1;
+                    continue;
+                }
+            }
             match step.kind {
                 StepKind::HumanGate => {
                     cp.suspended_step_id = step.id.clone();
@@ -206,7 +294,10 @@ impl<E: StepExecutor> SopRunner<E> {
                     }
                     let invocation = build_invocation(spec, &cp, step);
                     let started_at = Utc::now();
-                    let result = self.executor.run_tool(&invocation, tool, &cp.context).await;
+                    let result = execute_with_retry_and_timeout(step, || {
+                        self.executor.run_tool(&invocation, tool, &cp.context)
+                    })
+                    .await;
                     let finished_at = Utc::now();
                     if let Some(escalated) = record_step_result(
                         spec,
@@ -231,10 +322,10 @@ impl<E: StepExecutor> SopRunner<E> {
                     }
                     let invocation = build_invocation(spec, &cp, step);
                     let started_at = Utc::now();
-                    let result = self
-                        .executor
-                        .run_agent(&invocation, step, &cp.context)
-                        .await;
+                    let result = execute_with_retry_and_timeout(step, || {
+                        self.executor.run_agent(&invocation, step, &cp.context)
+                    })
+                    .await;
                     let finished_at = Utc::now();
                     if let Some(escalated) = record_step_result(
                         spec,
@@ -262,6 +353,42 @@ impl<E: StepExecutor> SopRunner<E> {
             },
             None,
         ))
+    }
+}
+
+async fn execute_with_retry_and_timeout<F, Fut>(
+    step: &SopStep,
+    mut run_once: F,
+) -> Result<StepExecutionOutput, StepExecutionError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<StepExecutionOutput, StepExecutionError>>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        let outcome = match step.timeout_ms {
+            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), run_once()).await {
+                Ok(res) => res,
+                Err(_) => Err(StepExecutionError::ToolFailed(format!(
+                    "step '{}' timed out after {ms}ms",
+                    step.id
+                ))),
+            },
+            None => run_once().await,
+        };
+
+        match outcome {
+            Ok(out) => return Ok(out),
+            Err(err @ StepExecutionError::ConsentRequired { .. }) => return Err(err),
+            Err(err) if attempt < step.retry_max => {
+                attempt += 1;
+                if step.retry_backoff_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(step.retry_backoff_ms)).await;
+                }
+                let _ = err;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 

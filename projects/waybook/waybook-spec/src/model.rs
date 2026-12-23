@@ -129,6 +129,14 @@ impl fmt::Display for StepKind {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Parsed step definition from a `## Step <id>: <title>` section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SopStep {
@@ -137,6 +145,14 @@ pub struct SopStep {
     pub kind: StepKind,
     pub obligation: Obligation,
     pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_max: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_backoff_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     pub instructions: String,
 }
 
@@ -151,6 +167,8 @@ pub struct SopSpec {
     pub risk_tier: RiskTier,
     pub allowed_tools: Vec<String>,
     pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     pub escalation: Option<String>,
     pub steps: Vec<SopStep>,
 }
@@ -169,6 +187,12 @@ impl SopSpec {
         feed_str(&mut hasher, &self.id);
         feed_str(&mut hasher, &self.version);
         feed_str(&mut hasher, self.risk_tier.as_str());
+        if let Some(schedule) = &self.schedule {
+            hasher.update([1u8]);
+            feed_str(&mut hasher, schedule);
+        } else {
+            hasher.update([0u8]);
+        }
 
         let normalized_tools: BTreeSet<&str> =
             self.allowed_tools.iter().map(String::as_str).collect();
@@ -190,6 +214,21 @@ impl SopSpec {
                 None => {
                     hasher.update([0u8]);
                 }
+            }
+            if let Some(when) = &step.when {
+                hasher.update([1u8]);
+                feed_str(&mut hasher, when);
+            } else {
+                hasher.update([0u8]);
+            }
+            feed_u64(&mut hasher, u64::from(step.retry_max));
+            feed_u64(&mut hasher, step.retry_backoff_ms);
+            match step.timeout_ms {
+                Some(ms) => {
+                    hasher.update([1u8]);
+                    feed_u64(&mut hasher, ms);
+                }
+                None => hasher.update([0u8]),
             }
             feed_str(&mut hasher, &step.instructions);
         }

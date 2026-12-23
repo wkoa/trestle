@@ -61,12 +61,13 @@ jobs:
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md projects/waybook/examples/opc-inventory-watch.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
           cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-triage.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-ota.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/opc-inventory-watch.sop.md --mock --approve
           cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
@@ -102,12 +103,13 @@ jobs:
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md projects/waybook/examples/android-panel-triage.sop.md projects/waybook/examples/android-panel-ota.sop.md projects/waybook/examples/opc-inventory-watch.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
           cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-triage.sop.md --mock --approve
           cargo run -p waybook-cli -- run projects/waybook/examples/android-panel-ota.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/opc-inventory-watch.sop.md --mock --approve
           cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p cordon-tauri-bridge --example tauri_bridge_demo

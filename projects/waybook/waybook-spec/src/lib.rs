@@ -32,14 +32,19 @@
 //! assert_eq!(spec.digest().len(), 64);
 //! ```
 
+pub mod condition;
 pub mod model;
 pub mod parser;
+pub mod schedule;
 pub mod validate;
 
+pub use condition::{ConditionLiteral, ConditionOp, StepCondition};
 pub use model::{Obligation, RiskTier, SopSpec, SopStep, SpecError, StepKind};
 pub use parser::parse_sop;
+pub use schedule::CronSchedule;
 pub use validate::{
     is_valid_semver, is_valid_sop_id, is_valid_step_id, validate_sop, MAX_IDENTIFIER_LEN,
+    MAX_RETRY_ATTEMPTS, MAX_RETRY_BACKOFF_MS, MAX_STEP_TIMEOUT_MS,
 };
 
 #[cfg(test)]
@@ -524,5 +529,66 @@ Run.
         let mut changed_ob = a.clone();
         changed_ob.steps[0].obligation = Obligation::Should;
         assert_ne!(a.digest(), changed_ob.digest());
+    }
+
+    #[test]
+    fn parses_cron_schedule_conditions_retries_and_timeouts() {
+        let doc = r#"---
+id: sop-opc-patrol
+title: "Daily OPC Inventory Watch"
+version: "1.0.0"
+owner: "@ops"
+review_cycle_days: 30
+risk_tier: l2_human_consent
+schedule: "0 9 * * 1-5"
+allowed_tools: [tallier.check_stock, tallier.draft_po]
+---
+
+## Step scan: Scan Warehouse Stock
+- kind: deterministic
+- obligation: MUST
+- tool: tallier.check_stock
+- retry_max: 2
+- retry_backoff_ms: 100
+- timeout_ms: 5000
+
+Scan active SKU bins.
+
+## Step draft: Draft Purchase Order
+- kind: deterministic
+- obligation: MUST
+- tool: tallier.draft_po
+- when: scan.shortfall_count > 0
+
+Prepare purchase order draft when shortfall exists.
+"#;
+        let spec = parse_sop(doc).unwrap();
+        assert_eq!(spec.schedule.as_deref(), Some("0 9 * * 1-5"));
+        let cron = CronSchedule::parse(spec.schedule.as_deref().unwrap()).unwrap();
+        assert!(cron.matches_fields(0, 9, 15, 6, 1));
+        assert!(!cron.matches_fields(0, 9, 15, 6, 0));
+
+        assert_eq!(spec.steps[0].retry_max, 2);
+        assert_eq!(spec.steps[0].retry_backoff_ms, 100);
+        assert_eq!(spec.steps[0].timeout_ms, Some(5000));
+        assert_eq!(
+            spec.steps[1].when.as_deref(),
+            Some("scan.shortfall_count > 0")
+        );
+
+        let bad_cron = doc.replace("0 9 * * 1-5", "99 9 * * 1-5");
+        assert!(matches!(
+            parse_sop(&bad_cron).unwrap_err(),
+            SpecError::InvalidField {
+                field: "schedule",
+                ..
+            }
+        ));
+
+        let bad_when = doc.replace("scan.shortfall_count > 0", "scan.shortfall_count > 'bad'");
+        assert!(matches!(
+            parse_sop(&bad_when).unwrap_err(),
+            SpecError::InvalidStep { field: "when", .. }
+        ));
     }
 }
