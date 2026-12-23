@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/telepane-capture"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["screen-capture", "video-frame", "remote-desktop", "zero-copy", "telepane"]
+categories = ["multimedia::video"]
 
 [lints]
 workspace = true

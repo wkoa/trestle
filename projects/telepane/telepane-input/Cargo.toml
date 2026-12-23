@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/telepane-input"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["input-injection", "remote-desktop", "keyboard", "mouse", "telepane"]
+categories = ["gui"]
 
 [lints]
 workspace = true

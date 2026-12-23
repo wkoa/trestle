@@ -1,6 +1,39 @@
-//! Telepane RTC: transport-agnostic WebRTC session configuration, DataChannel
-//! abstraction, and an in-memory bidirectional loopback transport for
-//! deterministic end-to-end protocol testing without live STUN/TURN servers.
+//! Telepane RTC: transport-agnostic WebRTC session configuration, secret-safe
+//! ICE credentials, DataChannel abstraction, and an in-memory bidirectional
+//! loopback transport for deterministic end-to-end protocol testing without
+//! live STUN/TURN servers.
+//!
+//! # Example
+//!
+//! ```
+//! use telepane_proto::{ControlMessage, MAX_WIRE_FRAME_BYTES};
+//! use telepane_rtc::{
+//!     recv_framed, send_framed, IceServerConfig, InMemoryLoopbackChannel, RtcSessionConfig,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+//! rt.block_on(async {
+//!     let config = RtcSessionConfig {
+//!         ice_servers: vec![IceServerConfig {
+//!             urls: vec!["turns:turn.example.com:5349".to_string()],
+//!             username: Some("demo".to_string()),
+//!             credential: Some("ephemeral-token".to_string()),
+//!         }],
+//!         force_relay: true,
+//!         data_channel_label: "telepane-control".to_string(),
+//!         max_message_bytes: MAX_WIRE_FRAME_BYTES,
+//!     };
+//!     let (controller, host) = InMemoryLoopbackChannel::pair_with_config(&config, 8)?;
+//!     let ping = ControlMessage::KeepAlive { timestamp_ms: 100 };
+//!     send_framed(&controller, &ping).await?;
+//!     let received: ControlMessage = recv_framed(&host).await?;
+//!     assert_eq!(received, ping);
+//!     Ok::<(), Box<dyn std::error::Error>>(())
+//! })?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -8,17 +41,46 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use telepane_proto::{decode_frame, encode_frame, CodecError, MAX_WIRE_FRAME_BYTES};
+use telepane_proto::{
+    decode_frame, encode_frame, CodecError, FRAME_HEADER_LEN, MAX_WIRE_FRAME_BYTES,
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Minimum valid `max_message_bytes` setting (4-byte frame header + minimum 2-byte JSON payload).
+pub const MIN_MESSAGE_BYTES: usize = FRAME_HEADER_LEN + 2;
 
 /// ICE server endpoint (STUN or TURN) used during WebRTC peer negotiation.
+///
+/// Implements [`Zeroize`] and [`ZeroizeOnDrop`] so any configured TURN
+/// `credential` is scrubbed from memory on drop, and redacts `credential` in
+/// [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IceServerConfig {
+    /// One or more `stun:`, `stuns:`, `turn:`, or `turns:` server URLs.
     pub urls: Vec<String>,
+    /// Optional TURN authentication username.
     pub username: Option<String>,
+    /// Optional TURN authentication credential (redacted in `Debug`, zeroized on drop).
     pub credential: Option<String>,
 }
+
+impl Zeroize for IceServerConfig {
+    fn zeroize(&mut self) {
+        if let Some(mut secret) = self.credential.take() {
+            secret.zeroize();
+        }
+    }
+}
+
+impl Drop for IceServerConfig {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for IceServerConfig {}
 
 impl fmt::Debug for IceServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,9 +96,13 @@ impl fmt::Debug for IceServerConfig {
 /// Configuration for establishing a Telepane RTC peer connection and control DataChannel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtcSessionConfig {
+    /// Configured STUN/TURN ICE servers.
     pub ice_servers: Vec<IceServerConfig>,
+    /// When `true`, forces all media and control traffic through a TURN relay server.
     pub force_relay: bool,
+    /// DataChannel label used for framed Telepane control messages.
     pub data_channel_label: String,
+    /// Maximum single wire frame size accepted on the DataChannel.
     pub max_message_bytes: usize,
 }
 
@@ -51,32 +117,123 @@ impl Default for RtcSessionConfig {
     }
 }
 
+fn validate_ice_url(url: &str) -> Result<bool, RtcError> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RtcError::InvalidConfig(format!(
+            "ICE server URL must not contain whitespace or control characters: {url:?}"
+        )));
+    }
+    let (rest, is_relay) = if let Some(rest) = url.strip_prefix("stun:") {
+        (rest, false)
+    } else if let Some(rest) = url.strip_prefix("stuns:") {
+        (rest, false)
+    } else if let Some(rest) = url.strip_prefix("turn:") {
+        (rest, true)
+    } else if let Some(rest) = url.strip_prefix("turns:") {
+        (rest, true)
+    } else {
+        return Err(RtcError::InvalidConfig(format!(
+            "unsupported ICE server URL scheme: {url}"
+        )));
+    };
+
+    let authority = rest.split('?').next().unwrap_or("");
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return Err(RtcError::InvalidConfig(format!(
+                "ICE server URL has malformed IPv6 host: {url}"
+            )));
+        };
+        if trailing.is_empty() {
+            (ipv6, None)
+        } else if let Some(port) = trailing.strip_prefix(':') {
+            (ipv6, Some(port))
+        } else {
+            return Err(RtcError::InvalidConfig(format!(
+                "ICE server URL has invalid characters after IPv6 host: {url}"
+            )));
+        }
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty() {
+        return Err(RtcError::InvalidConfig(format!(
+            "ICE server URL must specify a non-empty host: {url}"
+        )));
+    }
+    if let Some(port) = port_opt {
+        let valid_port = port.parse::<u16>().is_ok_and(|p| p > 0);
+        if !valid_port {
+            return Err(RtcError::InvalidConfig(format!(
+                "ICE server URL has invalid port `{port}`: {url}"
+            )));
+        }
+    }
+    Ok(is_relay)
+}
+
 impl RtcSessionConfig {
-    /// Validates DataChannel label, maximum message size, and ICE server URL schemes.
+    /// Validates DataChannel label, wire frame size bounds, ICE server URLs, and
+    /// relay configuration consistency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use telepane_rtc::{IceServerConfig, RtcError, RtcSessionConfig};
+    ///
+    /// let relay_without_turn = RtcSessionConfig {
+    ///     ice_servers: vec![IceServerConfig {
+    ///         urls: vec!["stun:stun.example.com:3478".to_string()],
+    ///         username: None,
+    ///         credential: None,
+    ///     }],
+    ///     force_relay: true,
+    ///     ..RtcSessionConfig::default()
+    /// };
+    /// assert!(matches!(
+    ///     relay_without_turn.validate(),
+    ///     Err(RtcError::InvalidConfig(_))
+    /// ));
+    /// ```
     pub fn validate(&self) -> Result<(), RtcError> {
         if self.data_channel_label.trim().is_empty() {
             let msg = "data_channel_label must not be empty".to_string();
             return Err(RtcError::InvalidConfig(msg));
         }
-        if self.max_message_bytes == 0 {
-            let msg = "max_message_bytes must be greater than zero".to_string();
+        if self.max_message_bytes < MIN_MESSAGE_BYTES {
+            let msg = format!(
+                "max_message_bytes ({}) must be at least {MIN_MESSAGE_BYTES}",
+                self.max_message_bytes
+            );
             return Err(RtcError::InvalidConfig(msg));
         }
+        if self.max_message_bytes > MAX_WIRE_FRAME_BYTES {
+            let msg = format!(
+                "max_message_bytes ({}) must not exceed {MAX_WIRE_FRAME_BYTES}",
+                self.max_message_bytes
+            );
+            return Err(RtcError::InvalidConfig(msg));
+        }
+
+        let mut has_relay_server = false;
         for server in &self.ice_servers {
             if server.urls.is_empty() {
                 let msg = "each ICE server must declare at least one URL".to_string();
                 return Err(RtcError::InvalidConfig(msg));
             }
             for url in &server.urls {
-                let valid_scheme = url.starts_with("stun:")
-                    || url.starts_with("stuns:")
-                    || url.starts_with("turn:")
-                    || url.starts_with("turns:");
-                if !valid_scheme {
-                    let msg = format!("unsupported ICE server URL scheme: {url}");
-                    return Err(RtcError::InvalidConfig(msg));
+                if validate_ice_url(url)? {
+                    has_relay_server = true;
                 }
             }
+        }
+        if self.force_relay && !has_relay_server {
+            let msg =
+                "force_relay requires at least one turn: or turns: ICE server URL".to_string();
+            return Err(RtcError::InvalidConfig(msg));
         }
         Ok(())
     }
@@ -86,11 +243,17 @@ impl RtcSessionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
+    /// Transport has been created but not yet started connecting.
     New,
+    /// ICE/DTLS/SCTP handshake is currently in progress.
     Connecting,
+    /// DataChannel is open and ready for bidirectional framed traffic.
     Connected,
+    /// Peer connectivity dropped temporarily and may attempt recovery.
     Disconnected,
+    /// Transport encountered an unrecoverable ICE or DTLS failure.
     Failed,
+    /// Transport was explicitly closed and will no longer transfer data.
     Closed,
 }
 
@@ -119,14 +282,24 @@ fn decode_state(raw: u8) -> ConnectionState {
 /// Errors produced by RTC session setup or DataChannel I/O.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RtcError {
+    /// Configuration failed validation checks.
     #[error("invalid RTC session configuration: {0}")]
     InvalidConfig(String),
+    /// Attempted to send or receive on a closed DataChannel.
     #[error("data channel is closed")]
     ChannelClosed,
+    /// Outbound payload exceeded the configured `max_message_bytes` limit.
     #[error("message payload exceeds maximum allowed size ({size} > {max})")]
-    MessageTooLarge { size: usize, max: usize },
+    MessageTooLarge {
+        /// Actual payload size in bytes.
+        size: usize,
+        /// Configured maximum wire message size in bytes.
+        max: usize,
+    },
+    /// Protocol frame encoding or decoding failed.
     #[error("protocol codec error: {0}")]
     Codec(#[from] CodecError),
+    /// Underlying transport backend error.
     #[error("transport error: {0}")]
     Transport(String),
 }
@@ -299,6 +472,8 @@ mod tests {
         KeyState, MouseButton, SessionNegotiation, SessionRole, PROTOCOL_VERSION,
     };
 
+    fn assert_zeroize_traits<T: Zeroize + ZeroizeOnDrop>() {}
+
     #[tokio::test]
     async fn loopback_transfers_framed_negotiation_and_control_messages_end_to_end() {
         let config = RtcSessionConfig {
@@ -409,36 +584,123 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_and_credential_redaction() {
-        let valid = RtcSessionConfig {
-            ice_servers: vec![IceServerConfig {
-                urls: vec!["turns:turn.example.com:5349".into()],
-                username: Some("alice".into()),
-                credential: Some("super-secret-value".into()),
-            }],
-            ..RtcSessionConfig::default()
+    fn ice_server_config_implements_zeroize_and_redacts_debug() {
+        assert_zeroize_traits::<IceServerConfig>();
+
+        let mut server = IceServerConfig {
+            urls: vec!["turns:turn.example.com:5349".into()],
+            username: Some("alice".into()),
+            credential: Some("super-secret-value".into()),
         };
-        assert!(valid.validate().is_ok());
-        let debug_repr = format!("{valid:?}");
+        let debug_repr = format!("{server:?}");
         assert!(!debug_repr.contains("super-secret-value"));
         assert!(debug_repr.contains("<redacted>"));
 
-        let bad_scheme = RtcSessionConfig {
+        server.zeroize();
+        assert!(server.credential.is_none());
+    }
+
+    #[test]
+    fn config_validation_enforces_message_bounds_ice_urls_and_force_relay() {
+        let valid = RtcSessionConfig {
             ice_servers: vec![IceServerConfig {
-                urls: vec!["http://example.com".into()],
+                urls: vec![
+                    "turns:turn.example.com:5349".into(),
+                    "turn:[2001:db8::1]:3478?transport=tcp".into(),
+                ],
+                username: Some("alice".into()),
+                credential: Some("ephemeral-credential".into()),
+            }],
+            force_relay: true,
+            ..RtcSessionConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        // max_message_bytes bounds.
+        let too_small = RtcSessionConfig {
+            max_message_bytes: MIN_MESSAGE_BYTES - 1,
+            ..RtcSessionConfig::default()
+        };
+        assert!(matches!(
+            too_small.validate(),
+            Err(RtcError::InvalidConfig(_))
+        ));
+
+        let min_exact = RtcSessionConfig {
+            max_message_bytes: MIN_MESSAGE_BYTES,
+            ..RtcSessionConfig::default()
+        };
+        assert!(min_exact.validate().is_ok());
+
+        let too_large = RtcSessionConfig {
+            max_message_bytes: MAX_WIRE_FRAME_BYTES + 1,
+            ..RtcSessionConfig::default()
+        };
+        assert!(matches!(
+            too_large.validate(),
+            Err(RtcError::InvalidConfig(_))
+        ));
+
+        // force_relay requires at least one turn: or turns: server.
+        let relay_empty = RtcSessionConfig {
+            force_relay: true,
+            ..RtcSessionConfig::default()
+        };
+        assert!(matches!(
+            relay_empty.validate(),
+            Err(RtcError::InvalidConfig(_))
+        ));
+
+        let relay_stun_only = RtcSessionConfig {
+            ice_servers: vec![IceServerConfig {
+                urls: vec!["stun:stun.example.com:3478".into()],
                 username: None,
                 credential: None,
             }],
+            force_relay: true,
             ..RtcSessionConfig::default()
         };
-        let scheme_err = bad_scheme.validate().unwrap_err();
-        assert!(matches!(scheme_err, RtcError::InvalidConfig(_)));
+        assert!(matches!(
+            relay_stun_only.validate(),
+            Err(RtcError::InvalidConfig(_))
+        ));
+
+        // Reject bad ICE URLs: bad scheme, empty host, whitespace, control chars, bad port.
+        let bad_urls = [
+            "http://example.com",
+            "stun:",
+            "turns:   ",
+            "stun:stun.example.com:3478 ",
+            "turn:192.0.2.1\n:3478",
+            "stun::3478",
+            "turn:?transport=udp",
+            "turns:[]:5349",
+            "turns:[2001:db8::1:5349",
+            "stun:stun.example.com:0",
+            "stun:stun.example.com:abc",
+        ];
+        for bad in bad_urls {
+            let cfg = RtcSessionConfig {
+                ice_servers: vec![IceServerConfig {
+                    urls: vec![bad.into()],
+                    username: None,
+                    credential: None,
+                }],
+                ..RtcSessionConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(), Err(RtcError::InvalidConfig(_))),
+                "expected invalid ICE URL to be rejected: {bad:?}"
+            );
+        }
 
         let empty_label = RtcSessionConfig {
             data_channel_label: "   ".into(),
             ..RtcSessionConfig::default()
         };
-        let label_err = empty_label.validate().unwrap_err();
-        assert!(matches!(label_err, RtcError::InvalidConfig(_)));
+        assert!(matches!(
+            empty_label.validate(),
+            Err(RtcError::InvalidConfig(_))
+        ));
     }
 }

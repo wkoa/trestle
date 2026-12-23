@@ -1,18 +1,35 @@
-//! Runnable Telepane Session demo: runs a consent-first attended remote
-//! assistance host over an in-memory WebRTC DataChannel loopback, rejecting
-//! pre-consent input, suppressing clipboard echoes, and releasing stuck modifiers
-//! automatically when the host revokes the session.
+//! End-to-end async Telepane attended remote assistance walkthrough:
+//! `ControllerSession` <-> `InMemoryLoopbackChannel` <-> `HostSession` +
+//! `SyntheticCapturer` + `SafeInputDispatcher`.
+//!
+//! Demonstrates:
+//! 1. Validated display setup and protocol negotiation over a framed loopback channel.
+//! 2. Pre-consent input rejection on both controller and host.
+//! 3. Explicit `ManualApproveOnly` approval + wire `ConsentApproved` signaling.
+//! 4. Deterministic frame capture (`SyntheticCapturer`) + `FramePacer` gating.
+//! 5. Multi-display switch, bounded pointer/key dispatch, and `KeepAlive`/`KeepAliveAck`.
+//! 6. Bidirectional `ClipboardGuard` echo-loop suppression.
+//! 7. Clean host revocation with automatic stuck-key/modifier cleanup.
+//!
+//! Run with:
+//! `cargo run -p telepane-session --example attended_session`
 
 use std::process::ExitCode;
 
 use telepane_capture::{CaptureBackend, PixelFormat, SyntheticCapturer};
 use telepane_input::{DesktopContextGuard, InputError, InputInjector, SafeInputDispatcher};
 use telepane_proto::{
-    ButtonState, ConsentMode, ControlMessage, DesktopContext, DisplayDescriptor, KeyMode, KeyState,
-    MouseButton, SessionNegotiation, SessionRole, PROTOCOL_VERSION,
+    ButtonState, ControlMessage, DesktopContext, DisplayDescriptor, KeyMode, KeyState, MouseButton,
+    SessionNegotiation, MAX_WIRE_FRAME_BYTES,
 };
-use telepane_rtc::{recv_framed, send_framed, InMemoryLoopbackChannel};
-use telepane_session::{FramePacer, HostPolicy, HostSession};
+use telepane_rtc::{
+    recv_framed, send_framed, DataChannelTransport, IceServerConfig, InMemoryLoopbackChannel,
+    RtcSessionConfig,
+};
+use telepane_session::{
+    ControllerEvent, ControllerPhase, ControllerPolicy, ControllerSession, FramePacer, HostEvent,
+    HostPolicy, HostSession, SessionError, SessionPhase,
+};
 
 struct DemoDesktopGuard;
 
@@ -74,7 +91,22 @@ fn main() -> ExitCode {
 }
 
 async fn run_demo() -> Result<(), String> {
-    let (controller_ch, host_ch) = InMemoryLoopbackChannel::pair("telepane-attended", 16);
+    let rtc_cfg = RtcSessionConfig {
+        ice_servers: vec![IceServerConfig {
+            urls: vec![
+                "stun:stun.example.com:3478".to_string(),
+                "turns:192.0.2.10:5349".to_string(),
+            ],
+            username: Some("demo-user".to_string()),
+            credential: Some("ephemeral-demo-token".to_string()),
+        }],
+        force_relay: false,
+        data_channel_label: "telepane-attended".to_string(),
+        max_message_bytes: MAX_WIRE_FRAME_BYTES,
+    };
+    let (controller_ch, host_ch) =
+        InMemoryLoopbackChannel::pair_with_config(&rtc_cfg, 16).map_err(|e| e.to_string())?;
+
     let displays = vec![
         DisplayDescriptor {
             id: 0,
@@ -91,18 +123,16 @@ async fn run_demo() -> Result<(), String> {
             is_primary: false,
         },
     ];
+    let capturer = SyntheticCapturer::try_new(displays.clone(), PixelFormat::Bgra8)
+        .map_err(|e| e.to_string())?;
     let dispatcher = SafeInputDispatcher::new(DemoDesktopGuard, DemoInjector);
-    let policy = HostPolicy::default();
-    let mut host =
-        HostSession::new(policy, displays, dispatcher, 1_000).map_err(|e| e.to_string())?;
+    let mut host = HostSession::new(HostPolicy::default(), displays, dispatcher, 1_000)
+        .map_err(|e| e.to_string())?;
+    let mut controller =
+        ControllerSession::new(ControllerPolicy::default(), 1_000).map_err(|e| e.to_string())?;
 
-    let controller_hello = SessionNegotiation {
-        protocol_version: PROTOCOL_VERSION,
-        role: SessionRole::Controller,
-        consent_mode: ConsentMode::ManualApproveOnly,
-        displays: Vec::new(),
-        supports_clipboard: true,
-    };
+    // 1. Handshake negotiation over framed DataChannel loopback.
+    let controller_hello = controller.build_negotiation();
     send_framed(&controller_ch, &controller_hello)
         .await
         .map_err(|e| e.to_string())?;
@@ -113,71 +143,167 @@ async fn run_demo() -> Result<(), String> {
     send_framed(&host_ch, &host_reply)
         .await
         .map_err(|e| e.to_string())?;
-    let _: SessionNegotiation = recv_framed(&controller_ch)
+    let received_reply: SessionNegotiation = recv_framed(&controller_ch)
         .await
         .map_err(|e| e.to_string())?;
-
-    let early = host.handle_control_message(
-        &ControlMessage::TextSequence {
-            text: "unauthorized".into(),
-        },
-        1_020,
+    controller
+        .handle_host_negotiation(&received_reply, 1_020)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "1. Negotiated session: host={:?}, controller={:?}, displays={}",
+        host.phase(),
+        controller.phase(),
+        controller.displays().len()
     );
-    match early {
-        Err(err) => println!("Pre-consent guard passed (rejected): {err}"),
-        Ok(_) => return Err("input before consent should have failed".into()),
+
+    // 2. Pre-consent rejection on both controller and host.
+    let early_text = ControlMessage::TextSequence {
+        text: "unauthorized".into(),
+    };
+    if !matches!(
+        controller.prepare_outbound(early_text.clone()),
+        Err(SessionError::ConsentPending)
+    ) {
+        return Err("controller should have blocked pre-consent outbound input".into());
+    }
+    send_framed(&controller_ch, &early_text)
+        .await
+        .map_err(|e| e.to_string())?;
+    let early_wire: ControlMessage = recv_framed(&host_ch).await.map_err(|e| e.to_string())?;
+    match host.handle_control_message(&early_wire, 1_030) {
+        Err(SessionError::ConsentPending) => {
+            println!("2. Pre-consent guards passed on both controller and host.");
+        }
+        other => return Err(format!("expected ConsentPending, got {other:?}")),
     }
 
+    // 3. Explicit host consent + wire ConsentApproved activation.
     host.approve_consent(1_050).map_err(|e| e.to_string())?;
-    println!("Host granted explicit ManualApproveOnly consent.");
+    send_framed(&host_ch, &ControlMessage::ConsentApproved)
+        .await
+        .map_err(|e| e.to_string())?;
+    let approval_msg: ControlMessage = recv_framed(&controller_ch)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ctrl_approval = controller
+        .handle_control_message(&approval_msg, 1_060)
+        .map_err(|e| e.to_string())?;
+    if ctrl_approval != ControllerEvent::ConsentApproved
+        || host.phase() != &SessionPhase::Active
+        || controller.phase() != &ControllerPhase::Active
+    {
+        return Err("session failed to activate cleanly after ConsentApproved".into());
+    }
+    println!("3. Explicit ManualApproveOnly consent granted; both peers Active.");
 
-    let capturer = SyntheticCapturer::single_display(1920, 1080, PixelFormat::Bgra8);
+    // 4. Synthetic screen capture + deterministic frame pacing.
     let frame = capturer.capture_frame(0).map_err(|e| e.to_string())?;
     let mut pacer = FramePacer::new(30, 1_000);
-    let emit = pacer.should_emit(1_060, !frame.dirty_rects.is_empty());
+    let emit_first = pacer.should_emit(1_070, !frame.dirty_rects.is_empty());
+    let emit_burst = pacer.should_emit(1_080, true);
     println!(
-        "Captured frame @{}us ({}x{}, emit={emit})",
+        "4. Captured frame @{}us ({}x{}, emit_first={emit_first}, emit_burst={emit_burst})",
         frame.timestamp_us, frame.width, frame.height
     );
 
-    let messages = [
-        ControlMessage::DisplaySwitch { display_id: 1 },
-        ControlMessage::PointerMove {
+    // 5. Display switch, bounded input, clipboard sync, and keepalive ack round-trip.
+    let switch_msg = controller.switch_display(1).map_err(|e| e.to_string())?;
+    let move_msg = controller
+        .prepare_outbound(ControlMessage::PointerMove {
             display_id: 1,
             x_norm: 0.5,
             y_norm: 0.5,
-        },
-        ControlMessage::ClipboardText {
-            text: "ticket-2026-demo".into(),
-        },
-        ControlMessage::KeyEvent {
+        })
+        .map_err(|e| e.to_string())?;
+    let clip_msg = controller
+        .prepare_local_clipboard("ticket-2026-example.com")
+        .ok_or_else(|| "expected controller clipboard update".to_string())?;
+    let key_msg = controller
+        .prepare_outbound(ControlMessage::KeyEvent {
             code: 0x2A,
             mode: KeyMode::ScancodeMap,
             state: KeyState::Down,
             is_modifier: true,
-        },
-    ];
-    for (idx, msg) in messages.iter().enumerate() {
+        })
+        .map_err(|e| e.to_string())?;
+    let ping_msg = controller
+        .poll_keepalive(6_100)
+        .ok_or_else(|| "expected controller keepalive probe".to_string())?;
+
+    let outbound = [switch_msg, move_msg, clip_msg, key_msg, ping_msg];
+    println!("5. Controller -> Host control frames:");
+    for (idx, msg) in outbound.iter().enumerate() {
         send_framed(&controller_ch, msg)
             .await
             .map_err(|e| e.to_string())?;
         let inbound: ControlMessage = recv_framed(&host_ch).await.map_err(|e| e.to_string())?;
-        let ts = 1_100 + u64::try_from(idx).unwrap_or(0) * 50;
+        let ts = 6_110 + u64::try_from(idx).unwrap_or(0) * 10;
         let event = host
             .handle_control_message(&inbound, ts)
             .map_err(|e| e.to_string())?;
-        println!("Processed message -> {event:?}");
+        println!("  [host-event] {event:?}");
+        if let HostEvent::KeepAliveAck { timestamp_ms } = event {
+            let ack = ControlMessage::KeepAliveAck { timestamp_ms };
+            send_framed(&host_ch, &ack)
+                .await
+                .map_err(|e| e.to_string())?;
+            let recv_ack: ControlMessage = recv_framed(&controller_ch)
+                .await
+                .map_err(|e| e.to_string())?;
+            let ack_ev = controller
+                .handle_control_message(&recv_ack, ts + 5)
+                .map_err(|e| e.to_string())?;
+            println!("  [ctrl-event] {ack_ev:?}");
+        }
     }
 
-    let echo = host.prepare_local_clipboard("ticket-2026-demo");
-    println!("Clipboard echo suppressed: {}", echo.is_none());
+    // 6. Bidirectional clipboard echo suppression.
+    let host_echo = host.prepare_local_clipboard("ticket-2026-example.com");
+    let host_fresh = host
+        .prepare_local_clipboard("host-diag-ready")
+        .ok_or_else(|| "expected fresh host clipboard outbound".to_string())?;
+    send_framed(&host_ch, &host_fresh)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ctrl_clip_in: ControlMessage = recv_framed(&controller_ch)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ctrl_clip_ev = controller
+        .handle_control_message(&ctrl_clip_in, 6_200)
+        .map_err(|e| e.to_string())?;
+    let ctrl_echo = controller.prepare_local_clipboard("host-diag-ready");
+    println!(
+        "6. Clipboard guard ok: host_echo_suppressed={}, ctrl_received={ctrl_clip_ev:?}, ctrl_echo_suppressed={}",
+        host_echo.is_none(),
+        ctrl_echo.is_none()
+    );
 
-    let closed = host
-        .revoke("operator clicked disconnect")
+    // 7. Clean host revocation releases held modifiers and closes controller cleanly.
+    let reason = "operator clicked disconnect";
+    let closed = host.revoke(reason).map_err(|e| e.to_string())?;
+    if host.dispatcher().has_pressed_state() {
+        return Err("host dispatcher still held pressed state after revoke".into());
+    }
+    send_framed(
+        &host_ch,
+        &ControlMessage::SessionClose {
+            reason: reason.to_string(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let close_wire: ControlMessage = recv_framed(&controller_ch)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ctrl_closed = controller
+        .handle_control_message(&close_wire, 6_250)
         .map_err(|e| e.to_string())?;
     println!(
-        "Session revoked -> {closed:?} (held_state={})",
+        "7. Session revoked -> host={closed:?} (held_state={}), controller={ctrl_closed:?}",
         host.dispatcher().has_pressed_state()
     );
+
+    host_ch.close().await.map_err(|e| e.to_string())?;
+    controller_ch.close().await.map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -1,6 +1,62 @@
 //! Telepane Input: cross-OS input injection traits and a desktop-context-safe
-//! dispatcher that ensures desktop attachment before every input event, clamps
-//! normalized pointer coordinates safely, and releases stuck modifiers on disconnect.
+//! dispatcher that enforces desktop attachment before every input event, clamps
+//! normalized pointer coordinates safely, caps concurrently held keys, and
+//! guarantees partial-failure-resilient stuck-key cleanup on disconnect.
+//!
+//! # Example
+//!
+//! ```
+//! use telepane_input::{
+//!     DesktopContextGuard, InputError, InputInjector, SafeInputDispatcher,
+//! };
+//! use telepane_proto::{
+//!     ButtonState, DesktopContext, DisplayDescriptor, KeyMode, KeyState, MouseButton,
+//! };
+//!
+//! struct AlwaysUserDesktop;
+//! impl DesktopContextGuard for AlwaysUserDesktop {
+//!     fn ensure_active_desktop(&mut self) -> Result<DesktopContext, InputError> {
+//!         Ok(DesktopContext::UserDesktop)
+//!     }
+//! }
+//!
+//! struct NoopInjector;
+//! impl InputInjector for NoopInjector {
+//!     fn inject_pointer_move(&mut self, _: u32, _: u32, _: u32) -> Result<(), InputError> {
+//!         Ok(())
+//!     }
+//!     fn inject_pointer_button(&mut self, _: MouseButton, _: ButtonState) -> Result<(), InputError> {
+//!         Ok(())
+//!     }
+//!     fn inject_key(&mut self, _: u32, _: KeyMode, _: KeyState) -> Result<(), InputError> {
+//!         Ok(())
+//!     }
+//!     fn inject_text_sequence(&mut self, _: &str) -> Result<(), InputError> {
+//!         Ok(())
+//!     }
+//!     fn release_all_modifiers(&mut self) -> Result<(), InputError> {
+//!         Ok(())
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut dispatcher = SafeInputDispatcher::new(AlwaysUserDesktop, NoopInjector);
+//! let display = DisplayDescriptor {
+//!     id: 0,
+//!     width: 1920,
+//!     height: 1080,
+//!     scale_factor: 1.0,
+//!     is_primary: true,
+//! };
+//! let point = dispatcher.dispatch_pointer_move(&display, 0.5, 0.5)?;
+//! assert_eq!((point.x, point.y), (960, 540));
+//! dispatcher.dispatch_key(0x2A, KeyMode::ScancodeMap, KeyState::Down, true)?;
+//! assert!(dispatcher.has_pressed_state());
+//! dispatcher.on_disconnect()?;
+//! assert!(!dispatcher.has_pressed_state());
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -9,24 +65,56 @@ use telepane_proto::{ButtonState, ControlMessage, DesktopContext, DisplayDescrip
 use telepane_proto::{KeyMode, KeyState, MouseButton};
 use thiserror::Error;
 
+/// Maximum number of distinct keys and modifiers tracked as held simultaneously.
+///
+/// Prevents unbounded memory growth if a buggy or malicious controller floods
+/// distinct key-down events without corresponding key-up releases.
+pub const MAX_CONCURRENT_PRESSED_KEYS: usize = 256;
+
 /// Clamped absolute pixel coordinates on a target display surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DisplayPoint {
+    /// Horizontal pixel coordinate in `0..width`.
     pub x: u32,
+    /// Vertical pixel coordinate in `0..height`.
     pub y: u32,
 }
 
-/// Errors raised during desktop context preparation or input injection.
+/// Errors raised during desktop context preparation, validation, or input injection.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InputError {
+    /// OS denied input injection privileges.
     #[error("permission denied for input injection")]
     PermissionDenied,
+    /// Attaching the injection thread to the active desktop failed.
     #[error("failed to attach to active desktop context: {0}")]
     DesktopSwitchFailed(String),
+    /// Display descriptor reported zero width or zero height.
     #[error("invalid display dimensions: {width}x{height}")]
-    InvalidDisplayBounds { width: u32, height: u32 },
+    InvalidDisplayBounds {
+        /// Reported width in pixels.
+        width: u32,
+        /// Reported height in pixels.
+        height: u32,
+    },
+    /// Pointer coordinate or scroll delta was NaN or infinite.
     #[error("input coordinates must be finite")]
     NonFiniteCoordinate,
+    /// Pointer move targeted a different display ID than the supplied descriptor.
+    #[error("pointer move targeted display {got}, but active display descriptor is {expected}")]
+    DisplayMismatch {
+        /// Identifier of the supplied active display descriptor.
+        expected: u32,
+        /// Display identifier requested by the incoming pointer move.
+        got: u32,
+    },
+    /// Concurrently held keys exceeded [`MAX_CONCURRENT_PRESSED_KEYS`].
+    #[error("too many concurrently pressed keys (maximum {max})")]
+    TooManyPressedKeys {
+        /// Configured cap on concurrently held keys.
+        max: usize,
+    },
+    /// Catch-all backend-specific injection failure.
     #[error("input injection backend error: {0}")]
     Backend(String),
 }
@@ -68,6 +156,23 @@ pub trait InputInjector {
 
 /// Clamps normalized coordinates `[0.0, 1.0]` into display pixel bounds `[0, width - 1]`
 /// and `[0, height - 1]` without integer overflow.
+///
+/// # Examples
+///
+/// ```
+/// use telepane_input::{clamp_normalized_point, DisplayPoint, InputError};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let clamped = clamp_normalized_point(-0.25, 1.5, 1920, 1080)?;
+/// assert_eq!(clamped, DisplayPoint { x: 0, y: 1079 });
+///
+/// assert_eq!(
+///     clamp_normalized_point(f64::NAN, 0.5, 1920, 1080),
+///     Err(InputError::NonFiniteCoordinate)
+/// );
+/// # Ok(())
+/// # }
+/// ```
 pub fn clamp_normalized_point(
     x_norm: f64,
     y_norm: f64,
@@ -94,7 +199,8 @@ pub fn clamp_normalized_point(
 }
 
 /// Safe input coordinator that enforces desktop context switching before every
-/// injection call, clamps pointer coordinates, and releases held keys on disconnect.
+/// injection call, clamps pointer coordinates, caps held key state, and releases
+/// tracked held inputs on disconnect with partial-failure recovery.
 pub struct SafeInputDispatcher<G, I> {
     guard: G,
     injector: I,
@@ -145,6 +251,11 @@ where
     /// Number of modifier keys currently tracked as pressed.
     pub fn pressed_modifier_count(&self) -> usize {
         self.pressed_modifiers.len()
+    }
+
+    /// Number of mouse buttons currently tracked as pressed.
+    pub fn pressed_button_count(&self) -> usize {
+        self.pressed_buttons.len()
     }
 
     /// Returns `true` if any key, modifier, or mouse button is currently tracked as held.
@@ -224,6 +335,12 @@ where
     }
 
     /// Ensures the active desktop, injects a key event, and updates pressed key tracking.
+    ///
+    /// - Rejects new [`KeyState::Down`] presses that would exceed
+    ///   [`MAX_CONCURRENT_PRESSED_KEYS`] before invoking the desktop guard or injector.
+    /// - On [`KeyState::Up`], removes `(code, mode)` from both regular and modifier
+    ///   tracking sets so a controller toggling `is_modifier` between down and up can
+    ///   never leave a phantom stuck modifier behind.
     pub fn dispatch_key(
         &mut self,
         code: u32,
@@ -231,19 +348,32 @@ where
         state: KeyState,
         is_modifier: bool,
     ) -> Result<(), InputError> {
+        let key = (code, mode);
+        if state == KeyState::Down {
+            let already_held =
+                self.pressed_keys.contains(&key) || self.pressed_modifiers.contains(&key);
+            let total_held = self.pressed_keys.len() + self.pressed_modifiers.len();
+            if !already_held && total_held >= MAX_CONCURRENT_PRESSED_KEYS {
+                return Err(InputError::TooManyPressedKeys {
+                    max: MAX_CONCURRENT_PRESSED_KEYS,
+                });
+            }
+        }
         self.prepare_desktop()?;
         self.injector.inject_key(code, mode, state)?;
-        let target = if is_modifier {
-            &mut self.pressed_modifiers
-        } else {
-            &mut self.pressed_keys
-        };
         match state {
             KeyState::Down => {
-                target.insert((code, mode));
+                if is_modifier {
+                    self.pressed_keys.remove(&key);
+                    self.pressed_modifiers.insert(key);
+                } else {
+                    self.pressed_modifiers.remove(&key);
+                    self.pressed_keys.insert(key);
+                }
             }
             KeyState::Up => {
-                target.remove(&(code, mode));
+                self.pressed_keys.remove(&key);
+                self.pressed_modifiers.remove(&key);
             }
         }
         Ok(())
@@ -256,6 +386,10 @@ where
     }
 
     /// Routes a protocol [`ControlMessage`] through the desktop-guarded dispatcher.
+    ///
+    /// Returns [`InputError::DisplayMismatch`] if a [`ControlMessage::PointerMove`]
+    /// targets a display ID different from `active_display.id`, preventing silent
+    /// clamping against another monitor's resolution.
     pub fn dispatch_control_message(
         &mut self,
         message: &ControlMessage,
@@ -267,11 +401,13 @@ where
                 x_norm,
                 y_norm,
             } => {
-                let target = DisplayDescriptor {
-                    id: *display_id,
-                    ..*active_display
-                };
-                self.dispatch_pointer_move(&target, *x_norm, *y_norm)?;
+                if *display_id != active_display.id {
+                    return Err(InputError::DisplayMismatch {
+                        expected: active_display.id,
+                        got: *display_id,
+                    });
+                }
+                self.dispatch_pointer_move(active_display, *x_norm, *y_norm)?;
                 Ok(())
             }
             ControlMessage::PointerButton { button, state } => {
@@ -290,11 +426,19 @@ where
             ControlMessage::SessionClose { .. } => self.on_disconnect(),
             ControlMessage::ClipboardText { .. }
             | ControlMessage::DisplaySwitch { .. }
-            | ControlMessage::KeepAlive { .. } => Ok(()),
+            | ControlMessage::KeepAlive { .. }
+            | ControlMessage::KeepAliveAck { .. }
+            | ControlMessage::ConsentApproved
+            | ControlMessage::ConsentRejected { .. } => Ok(()),
         }
     }
 
     /// Releases all tracked keys, mouse buttons, and modifiers when a session ends.
+    ///
+    /// Each tracked item is removed only after its corresponding OS release succeeds.
+    /// If the host desktop transiently rejects one or more releases, `on_disconnect()`
+    /// returns the first error while keeping failed items tracked so retrying
+    /// `on_disconnect()` finishes cleanup accurately.
     pub fn on_disconnect(&mut self) -> Result<(), InputError> {
         if !self.has_pressed_state() {
             return Ok(());
@@ -304,26 +448,38 @@ where
         let mut first_err: Option<InputError> = None;
 
         let stuck_keys: Vec<(u32, KeyMode)> = self.pressed_keys.iter().copied().collect();
-        self.pressed_keys.clear();
         for (code, mode) in stuck_keys {
-            if let Err(err) = self.injector.inject_key(code, mode, KeyState::Up) {
-                first_err = first_err.or(Some(err));
+            match self.injector.inject_key(code, mode, KeyState::Up) {
+                Ok(()) => {
+                    self.pressed_keys.remove(&(code, mode));
+                }
+                Err(err) => {
+                    first_err = first_err.or(Some(err));
+                }
             }
         }
 
         let stuck_buttons: Vec<MouseButton> = self.pressed_buttons.iter().copied().collect();
-        self.pressed_buttons.clear();
         let released = ButtonState::Released;
         for button in stuck_buttons {
-            if let Err(err) = self.injector.inject_pointer_button(button, released) {
-                first_err = first_err.or(Some(err));
+            match self.injector.inject_pointer_button(button, released) {
+                Ok(()) => {
+                    self.pressed_buttons.remove(&button);
+                }
+                Err(err) => {
+                    first_err = first_err.or(Some(err));
+                }
             }
         }
 
         if !self.pressed_modifiers.is_empty() {
-            self.pressed_modifiers.clear();
-            if let Err(err) = self.injector.release_all_modifiers() {
-                first_err = first_err.or(Some(err));
+            match self.injector.release_all_modifiers() {
+                Ok(()) => {
+                    self.pressed_modifiers.clear();
+                }
+                Err(err) => {
+                    first_err = first_err.or(Some(err));
+                }
             }
         }
 
@@ -352,10 +508,13 @@ mod tests {
         ReleaseAllModifiers,
     }
 
+    type EventLog = Rc<RefCell<Vec<EventRecord>>>;
+    type FaultHandle = Rc<RefCell<FaultState>>;
+
     struct MockGuard {
         context: DesktopContext,
         fail_next: bool,
-        log: Rc<RefCell<Vec<EventRecord>>>,
+        log: EventLog,
     }
 
     impl DesktopContextGuard for MockGuard {
@@ -371,8 +530,16 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FaultState {
+        fail_key_up: BTreeSet<u32>,
+        fail_button_release: BTreeSet<MouseButton>,
+        fail_release_modifiers: bool,
+    }
+
     struct MockInjector {
-        log: Rc<RefCell<Vec<EventRecord>>>,
+        log: EventLog,
+        faults: FaultHandle,
     }
 
     impl InputInjector for MockInjector {
@@ -392,6 +559,13 @@ mod tests {
             button: MouseButton,
             state: ButtonState,
         ) -> Result<(), InputError> {
+            if state == ButtonState::Released
+                && self.faults.borrow_mut().fail_button_release.remove(&button)
+            {
+                return Err(InputError::Backend(format!(
+                    "transient button release failure for {button:?}"
+                )));
+            }
             let ev = EventRecord::PointerButton(button, state);
             self.log.borrow_mut().push(ev);
             Ok(())
@@ -412,6 +586,11 @@ mod tests {
             mode: KeyMode,
             state: KeyState,
         ) -> Result<(), InputError> {
+            if state == KeyState::Up && self.faults.borrow_mut().fail_key_up.remove(&code) {
+                return Err(InputError::Backend(format!(
+                    "transient key release failure for 0x{code:02x}"
+                )));
+            }
             let ev = EventRecord::Key(code, mode, state);
             self.log.borrow_mut().push(ev);
             Ok(())
@@ -424,27 +603,46 @@ mod tests {
         }
 
         fn release_all_modifiers(&mut self) -> Result<(), InputError> {
+            let mut faults = self.faults.borrow_mut();
+            if faults.fail_release_modifiers {
+                faults.fail_release_modifiers = false;
+                return Err(InputError::Backend(
+                    "transient modifier release failure".into(),
+                ));
+            }
+            drop(faults);
             let ev = EventRecord::ReleaseAllModifiers;
             self.log.borrow_mut().push(ev);
             Ok(())
         }
     }
 
-    fn make_dispatcher(
+    fn make_dispatcher_with_faults(
         context: DesktopContext,
     ) -> (
         SafeInputDispatcher<MockGuard, MockInjector>,
-        Rc<RefCell<Vec<EventRecord>>>,
+        EventLog,
+        FaultHandle,
     ) {
         let log = Rc::new(RefCell::new(Vec::new()));
+        let faults = Rc::new(RefCell::new(FaultState::default()));
         let guard = MockGuard {
             context,
             fail_next: false,
             log: Rc::clone(&log),
         };
-        let inj_log = Rc::clone(&log);
-        let injector = MockInjector { log: inj_log };
-        (SafeInputDispatcher::new(guard, injector), log)
+        let injector = MockInjector {
+            log: Rc::clone(&log),
+            faults: Rc::clone(&faults),
+        };
+        (SafeInputDispatcher::new(guard, injector), log, faults)
+    }
+
+    fn make_dispatcher(
+        context: DesktopContext,
+    ) -> (SafeInputDispatcher<MockGuard, MockInjector>, EventLog) {
+        let (dispatcher, log, _) = make_dispatcher_with_faults(context);
+        (dispatcher, log)
     }
 
     fn sample_display() -> DisplayDescriptor {
@@ -495,8 +693,10 @@ mod tests {
             fail_next: true,
             log: Rc::clone(&log),
         };
-        let inj_log = Rc::clone(&log);
-        let injector = MockInjector { log: inj_log };
+        let injector = MockInjector {
+            log: Rc::clone(&log),
+            faults: Rc::new(RefCell::new(FaultState::default())),
+        };
         let mut dispatcher = SafeInputDispatcher::new(guard, injector);
 
         let err = dispatcher.dispatch_text_sequence("blocked").unwrap_err();
@@ -555,6 +755,7 @@ mod tests {
 
         assert_eq!(dispatcher.pressed_modifier_count(), 1);
         assert_eq!(dispatcher.pressed_key_count(), 1);
+        assert_eq!(dispatcher.pressed_button_count(), 1);
         assert!(dispatcher.has_pressed_state());
 
         log.borrow_mut().clear();
@@ -576,6 +777,152 @@ mod tests {
 
         log.borrow_mut().clear();
         dispatcher.on_disconnect().unwrap();
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn key_up_clears_both_regular_and_modifier_sets_despite_flag_toggle() {
+        let (mut dispatcher, _) = make_dispatcher(DesktopContext::UserDesktop);
+
+        // Down as modifier, Up mistakenly flagged as non-modifier -> must not stick.
+        dispatcher
+            .dispatch_key(0x2A, KeyMode::ScancodeMap, KeyState::Down, true)
+            .unwrap();
+        assert_eq!(dispatcher.pressed_modifier_count(), 1);
+        dispatcher
+            .dispatch_key(0x2A, KeyMode::ScancodeMap, KeyState::Up, false)
+            .unwrap();
+        assert_eq!(dispatcher.pressed_modifier_count(), 0);
+        assert_eq!(dispatcher.pressed_key_count(), 0);
+        assert!(!dispatcher.has_pressed_state());
+
+        // Down as regular key, Up mistakenly flagged as modifier -> must not stick.
+        dispatcher
+            .dispatch_key(0x1E, KeyMode::LayoutTranslate, KeyState::Down, false)
+            .unwrap();
+        assert_eq!(dispatcher.pressed_key_count(), 1);
+        dispatcher
+            .dispatch_key(0x1E, KeyMode::LayoutTranslate, KeyState::Up, true)
+            .unwrap();
+        assert_eq!(dispatcher.pressed_key_count(), 0);
+        assert_eq!(dispatcher.pressed_modifier_count(), 0);
+        assert!(!dispatcher.has_pressed_state());
+    }
+
+    #[test]
+    fn pressed_key_cap_prevents_unbounded_key_down_memory_growth() {
+        let (mut dispatcher, log) = make_dispatcher(DesktopContext::UserDesktop);
+
+        for code in 0..u32::try_from(MAX_CONCURRENT_PRESSED_KEYS).unwrap() {
+            let is_mod = code % 64 == 0;
+            dispatcher
+                .dispatch_key(code, KeyMode::ScancodeMap, KeyState::Down, is_mod)
+                .unwrap();
+        }
+        assert_eq!(
+            dispatcher.pressed_key_count() + dispatcher.pressed_modifier_count(),
+            MAX_CONCURRENT_PRESSED_KEYS
+        );
+
+        // Key-repeat of an already held key still succeeds without growing tracked state.
+        dispatcher
+            .dispatch_key(0, KeyMode::ScancodeMap, KeyState::Down, true)
+            .unwrap();
+
+        log.borrow_mut().clear();
+        // A new distinct key above the cap must be rejected before touching the OS injector.
+        let overflow_err = dispatcher
+            .dispatch_key(999, KeyMode::ScancodeMap, KeyState::Down, false)
+            .unwrap_err();
+        assert_eq!(
+            overflow_err,
+            InputError::TooManyPressedKeys {
+                max: MAX_CONCURRENT_PRESSED_KEYS,
+            }
+        );
+        assert!(log.borrow().is_empty());
+
+        // Releasing one held key opens a slot for a new key press.
+        dispatcher
+            .dispatch_key(1, KeyMode::ScancodeMap, KeyState::Up, false)
+            .unwrap();
+        dispatcher
+            .dispatch_key(999, KeyMode::ScancodeMap, KeyState::Down, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn on_disconnect_retains_failed_items_so_retry_completes_cleanup() {
+        let (mut dispatcher, log, faults) =
+            make_dispatcher_with_faults(DesktopContext::UserDesktop);
+
+        dispatcher
+            .dispatch_key(0x1E, KeyMode::ScancodeMap, KeyState::Down, false)
+            .unwrap();
+        dispatcher
+            .dispatch_key(0x1F, KeyMode::ScancodeMap, KeyState::Down, false)
+            .unwrap();
+        dispatcher
+            .dispatch_key(0x2A, KeyMode::ScancodeMap, KeyState::Down, true)
+            .unwrap();
+        dispatcher
+            .dispatch_pointer_button(MouseButton::Left, ButtonState::Pressed)
+            .unwrap();
+        dispatcher
+            .dispatch_pointer_button(MouseButton::Right, ButtonState::Pressed)
+            .unwrap();
+
+        // Inject transient failures on one key, one mouse button, and modifier release.
+        {
+            let mut f = faults.borrow_mut();
+            f.fail_key_up.insert(0x1F);
+            f.fail_button_release.insert(MouseButton::Right);
+            f.fail_release_modifiers = true;
+        }
+        log.borrow_mut().clear();
+
+        let first_attempt = dispatcher.on_disconnect();
+        assert!(matches!(first_attempt, Err(InputError::Backend(_))));
+        assert!(dispatcher.has_pressed_state());
+        assert_eq!(dispatcher.pressed_key_count(), 1);
+        assert_eq!(dispatcher.pressed_button_count(), 1);
+        assert_eq!(dispatcher.pressed_modifier_count(), 1);
+
+        // Retry should only release the items that previously failed.
+        log.borrow_mut().clear();
+        dispatcher.on_disconnect().unwrap();
+        assert!(!dispatcher.has_pressed_state());
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                EventRecord::EnsureDesktop(DesktopContext::UserDesktop),
+                EventRecord::Key(0x1F, KeyMode::ScancodeMap, KeyState::Up),
+                EventRecord::PointerButton(MouseButton::Right, ButtonState::Released),
+                EventRecord::ReleaseAllModifiers,
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_control_message_rejects_cross_display_pointer_mismatch() {
+        let (mut dispatcher, log) = make_dispatcher(DesktopContext::UserDesktop);
+        let active_display = sample_display();
+        let mismatched = ControlMessage::PointerMove {
+            display_id: 2,
+            x_norm: 0.5,
+            y_norm: 0.5,
+        };
+
+        let err = dispatcher
+            .dispatch_control_message(&mismatched, &active_display)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            InputError::DisplayMismatch {
+                expected: 0,
+                got: 2,
+            }
+        );
         assert!(log.borrow().is_empty());
     }
 }

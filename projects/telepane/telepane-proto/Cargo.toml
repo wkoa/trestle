@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/telepane-proto"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["remote-desktop", "protocol", "framing", "codec", "telepane"]
+categories = ["network-programming", "encoding"]
 
 [lints]
 workspace = true

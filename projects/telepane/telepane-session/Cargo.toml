@@ -6,17 +6,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/telepane-session"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["remote-desktop", "session", "hitl", "clipboard", "telepane"]
+categories = ["network-programming", "authentication"]
 
 [lints]
 workspace = true
 
 [dependencies]
+rand.workspace = true
 serde.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 telepane-input.workspace = true
 telepane-proto.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 telepane-capture.workspace = true
