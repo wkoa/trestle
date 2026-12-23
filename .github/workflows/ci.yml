@@ -60,7 +60,10 @@ jobs:
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p weir-hpke --example handshake_demo
           cargo run -p weir-policy --example policy_sim
+          cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
+          cargo run -p telepane-session --example attended_session
+          cargo run -p workgraph-schema --example workspace_flow
 
   rust-macos:
     name: Rust (macos-latest)
@@ -88,4 +91,7 @@ jobs:
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
           cargo run -p weir-hpke --example handshake_demo
           cargo run -p weir-policy --example policy_sim
+          cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
+          cargo run -p telepane-session --example attended_session
+          cargo run -p workgraph-schema --example workspace_flow

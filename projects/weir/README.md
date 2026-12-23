@@ -17,6 +17,7 @@ Weir separates cryptographic device authentication, pure split-tunnel routing de
 - `weir-hpke`: X25519 device keypairs and authenticated challenge sealing/opening.
 - `weir-policy`: Pure split-tunnel policy validation, deterministic physical adapter selection, and routing decision state machine.
 - `weir-helper-proto`: Bounded JSON-over-pipe/UDS IPC contract between an unprivileged UI client and an on-demand elevated network helper.
+- `weir-manifest`: External JSON deployment profile loader (`DeploymentProfile`) and Ed25519-signed release manifest verifier with anti-downgrade SemVer checks and SHA-256 artifact verification.
 
 ## Quickstart
 
@@ -28,10 +29,13 @@ cargo run -p weir-hpke --example handshake_demo
 
 # 2. Split-tunnel policy validation and 3-scenario routing simulation (DirectOffice, SplitTunnelVpn, Conflict)
 cargo run -p weir-policy --example policy_sim
+
+# 3. Deployment profile validation, Ed25519 release signing/verification, and downgrade/tamper rejection
+cargo run -p weir-manifest --example verify_release
 ```
 
 ## Testing
 
 ```bash
-cargo test -p weir-hpke -p weir-policy -p weir-helper-proto
+cargo test -p weir-hpke -p weir-policy -p weir-helper-proto -p weir-manifest
 ```

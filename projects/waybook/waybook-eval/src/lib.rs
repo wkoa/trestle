@@ -191,6 +191,42 @@ pub fn evaluate_golden(trace: &ExecutionTrace, expected: &GoldenExpectation) -> 
     }
 }
 
+/// Proposed Markdown SOP revision derived from a [`DriftReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SopPatchSuggestion {
+    pub sop_id: String,
+    pub target: String,
+    pub rationale: String,
+    pub markdown_snippet: String,
+}
+
+/// Converts actionable findings in `report` into reviewable SOP patch proposals.
+pub fn propose_sop_revisions(spec: &SopSpec, report: &DriftReport) -> Vec<SopPatchSuggestion> {
+    let mut proposals = Vec::new();
+    for finding in &report.findings {
+        let target = &finding.target;
+        let is_step = spec.steps.iter().any(|s| s.id == *target);
+        let markdown_snippet = if is_step {
+            let note = &finding.suggested_action;
+            format!(
+                "<!-- Proposed update for step '{target}' in {} v{} -->\n> Note: {note}",
+                spec.id, spec.version
+            )
+        } else {
+            format!(
+                "<!-- Remove or replace unavailable tool '{target}' in frontmatter -->\n# allowed_tools: replace '{target}'"
+            )
+        };
+        proposals.push(SopPatchSuggestion {
+            sop_id: spec.id.clone(),
+            target: finding.target.clone(),
+            rationale: finding.reason.clone(),
+            markdown_snippet,
+        });
+    }
+    proposals
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -243,6 +279,17 @@ Check.
         let report = analyze_drift(&spec, &traces, &available, DriftPolicy::default());
         assert!(!report.is_healthy());
         assert_eq!(report.findings.len(), 2);
+
+        let patches = propose_sop_revisions(&spec, &report);
+        assert_eq!(patches.len(), 2);
+        let has_tool = patches
+            .iter()
+            .any(|p| p.target == "b.fix" && p.markdown_snippet.contains("replace 'b.fix'"));
+        let has_step = patches
+            .iter()
+            .any(|p| p.target == "s1" && p.markdown_snippet.contains("had to flush cache first"));
+        assert!(has_tool);
+        assert!(has_step);
 
         let eval = evaluate_golden(
             &traces[0],

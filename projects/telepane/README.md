@@ -19,18 +19,23 @@ telepane-proto    (zero internal deps — protocol messages & length-prefixed fr
 telepane-capture  (depends on telepane-proto — capture traits, VideoFrame, SyntheticCapturer)
 telepane-input    (depends on telepane-proto — DesktopContextGuard, InputInjector, SafeInputDispatcher)
 telepane-rtc      (depends on telepane-proto — ICE/RTC config, DataChannelTransport, InMemoryLoopbackChannel)
+telepane-session  (depends on telepane-proto & telepane-input — consent-first HostSession, ClipboardGuard, FramePacer)
 ```
 
 ## Quickstart
 
-Run the end-to-end async in-memory controller <-> host remote assistance session in a single command (negotiates `ManualApproveOnly`, captures a frame from `SyntheticCapturer`, streams framed control messages over `InMemoryLoopbackChannel`, demonstrates desktop-switch-before-text-sequence, and releases held modifiers automatically on `SessionClose`):
+Run either self-contained end-to-end async remote assistance session demo:
 
 ```bash
+# 1. Low-level DataChannel loopback + SafeInputDispatcher demo
 cargo run -p telepane-rtc --example loopback_session
+
+# 2. Full consent-first HostSession state machine (pre-consent block, display switch, clipboard echo suppression, revocation cleanup)
+cargo run -p telepane-session --example attended_session
 ```
 
 ## Quick Verification
 
 ```bash
-cargo test -p telepane-proto -p telepane-capture -p telepane-input -p telepane-rtc
+cargo test -p telepane-proto -p telepane-capture -p telepane-input -p telepane-rtc -p telepane-session
 ```

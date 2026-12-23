@@ -7,15 +7,19 @@ members = [
     "projects/waybook/waybook-spec",
     "projects/waybook/waybook-runtime",
     "projects/waybook/waybook-eval",
+    "projects/waybook/waybook-store",
     "projects/waybook/waybook-cordon",
     "projects/waybook/waybook-cli",
     "projects/weir/weir-hpke",
     "projects/weir/weir-policy",
     "projects/weir/weir-helper-proto",
+    "projects/weir/weir-manifest",
     "projects/telepane/telepane-proto",
     "projects/telepane/telepane-capture",
     "projects/telepane/telepane-input",
     "projects/telepane/telepane-rtc",
+    "projects/telepane/telepane-session",
+    "projects/workgraph/workgraph-schema",
 ]
 
 [workspace.package]
@@ -63,11 +67,15 @@ cordon-tauri-bridge = { path = "projects/cordon/cordon-tauri-bridge", version = 
 waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
 waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
 waybook-eval = { path = "projects/waybook/waybook-eval", version = "0.1.0" }
+waybook-store = { path = "projects/waybook/waybook-store", version = "0.1.0" }
 waybook-cordon = { path = "projects/waybook/waybook-cordon", version = "0.1.0" }
 weir-hpke = { path = "projects/weir/weir-hpke", version = "0.1.0" }
 weir-policy = { path = "projects/weir/weir-policy", version = "0.1.0" }
 weir-helper-proto = { path = "projects/weir/weir-helper-proto", version = "0.1.0" }
+weir-manifest = { path = "projects/weir/weir-manifest", version = "0.1.0" }
 telepane-proto = { path = "projects/telepane/telepane-proto", version = "0.1.0" }
 telepane-capture = { path = "projects/telepane/telepane-capture", version = "0.1.0" }
 telepane-input = { path = "projects/telepane/telepane-input", version = "0.1.0" }
 telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "0.1.0" }
+telepane-session = { path = "projects/telepane/telepane-session", version = "0.1.0" }
+workgraph-schema = { path = "projects/workgraph/workgraph-schema", version = "0.1.0" }

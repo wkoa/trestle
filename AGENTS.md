@@ -2,7 +2,7 @@
 
 This repository is developed privately today with the explicit goal of being **open-sourced publicly under `MIT OR Apache-2.0`**. Every human contributor and AI coding agent MUST treat every commit, comment, test fixture, issue, pull request, and CI log as **public-by-default**.
 
-These articles are binding across all crates and sub-projects (`Cordon`, `Waybook`, `Weir`, `Telepane`, and any future project under `projects/`).
+These articles are binding across all crates and sub-projects (`Cordon`, `Waybook`, `Weir`, `Telepane`, `Workgraph`, and any future project under `projects/`).
 
 ---
 
@@ -28,8 +28,8 @@ These articles are binding across all crates and sub-projects (`Cordon`, `Wayboo
 1. **Standalone Identity**: Every directory under `projects/<name>/` is an independent open-source project with its own brand-neutral name, `README.md`, maturity badge (`Experimental` / `Alpha` / `Beta` / `Stable`), and runnable example/tests. Never prefix project names or public types with a downstream company brand.
 2. **Split-Ready Hygiene**: Keep each sub-project cleanly self-contained so it can be published independently to `crates.io` or split into its own GitHub repository via `git subtree split` without code rewrites.
 3. **Strictly Acyclic Dependency Graph**:
-   - `cordon`, `weir`, and `telepane` MUST have **zero** dependencies on one another or on `waybook`.
-   - `waybook` core crates (`waybook-spec`, `waybook-runtime`, `waybook-eval`) interact with tools only through abstract traits (`StepExecutor`); any `cordon` bridge lives in an optional adapter crate or feature.
+   - `cordon`, `weir`, `telepane`, and `workgraph` MUST have **zero** dependencies on one another or on `waybook`.
+   - `waybook` core crates (`waybook-spec`, `waybook-runtime`, `waybook-eval`, `waybook-store`) interact with tools only through abstract traits (`StepExecutor`); any `cordon` bridge lives in an optional adapter crate or feature.
 4. **One-Way Downstream Flow**: Downstream products consume Trestle crates via pinned release tags or commit SHAs. Trestle MUST NEVER depend on or reference any private repository, private package registry, or internal runner.
 
 ## Article IV — Rust Safety, Security & Cryptographic Invariants
@@ -43,8 +43,9 @@ These articles are binding across all crates and sub-projects (`Cordon`, `Wayboo
 4. **Non-Negotiable Domain Invariants** (must always be pinned by regression tests):
    - **Cordon**: `L3Forbidden` is always denied; effective scopes are always `principal ∩ agent`; `L2HumanConsent` tickets are single-use, expiry-checked, and cryptographically bound to canonicalized parameters; audit log hash chain verifies end-to-end.
    - **Waybook**: Tool calls outside `allowed_tools` are rejected at both parse time and runtime; `human_gate` steps MUST suspend with serializable checkpoints and never auto-approve.
-   - **Weir**: `SplitPolicy` MUST reject default routes (`0.0.0.0/0`), non-canonical prefixes, and tunnel-pool overlaps; `HelperCommand` MUST remain a fixed minimal surface with no arbitrary route/DNS/proxy mutation commands.
-   - **Telepane**: `SafeInputDispatcher` MUST ensure active desktop context before every pointer/key/text injection and release all tracked held keys/modifiers on disconnect; frame decoding MUST enforce strict byte limits.
+   - **Weir**: `SplitPolicy` MUST reject default routes (`0.0.0.0/0`), non-canonical prefixes, and tunnel-pool overlaps; `HelperCommand` MUST remain a fixed minimal surface with no arbitrary route/DNS/proxy mutation commands; `ManifestVerifier` MUST reject untrusted keys, tampered payloads, expired manifests, and SemVer downgrades.
+   - **Telepane**: `SafeInputDispatcher` MUST ensure active desktop context before every pointer/key/text injection and release all tracked held keys/modifiers on disconnect; `HostSession` MUST reject control input prior to explicit consent; frame decoding MUST enforce strict byte limits.
+   - **Workgraph**: `EntityRef` URIs MUST reject malformed schemes and path traversal; `Document::apply_patch` MUST enforce optimistic revision checks atomically.
 
 ## Article V — Agent-Native & Living-SOP Design Rules
 

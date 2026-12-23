@@ -1,0 +1,23 @@
+[package]
+name = "waybook-store"
+description = "Durable pure-Rust checkpoint and append-only JSONL execution trace storage for Waybook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+waybook-runtime.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+waybook-spec.workspace = true

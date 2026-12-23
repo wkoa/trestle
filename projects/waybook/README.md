@@ -12,9 +12,10 @@ An independent, human-and-agent-shared **Executable Living SOP Engine** (`MIT OR
 
 - `waybook-spec`: Zero-dependency Markdown + YAML frontmatter SOP parser and static policy linter.
 - `waybook-runtime`: Hybrid step runner with serializable suspend/resume checkpoints (`StepExecutor` trait only; zero Cordon coupling).
-- `waybook-eval`: Drift detection, tool-schema impact checks, and golden-trace regression evaluator.
+- `waybook-eval`: Drift detection, tool-schema impact checks, Markdown SOP patch proposals (`propose_sop_revisions`), and golden-trace regression evaluator.
+- `waybook-store`: Pure-Rust durable checkpoint & append-only JSONL execution trace storage (`CheckpointStore`, `TraceStore`, `InMemoryStore`, `FsStore`).
 - `waybook-cordon`: Optional adapter bridging `waybook_runtime::StepExecutor` onto `cordon_core::ActionRegistry` with pluggable `AgentReasoner` hooks and single-use Ed25519 `ConsentTicket` enforcement for `L2HumanConsent` tools.
-- `waybook-cli`: CLI (`waybook check`, `waybook inspect`, `waybook run --mock [--approve]`) for CI validation and local dry-run demos.
+- `waybook-cli`: CLI (`waybook check`, `waybook inspect`, `waybook run --mock [--approve] [--state-dir]`, `waybook pending`, `waybook resume`, `waybook drift`) for CI validation and local dry-run demos.
 
 ## Quick Start
 
