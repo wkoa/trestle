@@ -30,6 +30,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("agpl-license-header", re.compile(r"GNU AFFERO GENERAL PUBLIC LICENSE", re.IGNORECASE)),
     ("gpl-license-header", re.compile(r"GNU GENERAL PUBLIC LICENSE", re.IGNORECASE)),
+    ("lgpl-license-header", re.compile(r"GNU LESSER GENERAL PUBLIC LICENSE", re.IGNORECASE)),
     (
         "rfc1918-private-ip",
         re.compile(

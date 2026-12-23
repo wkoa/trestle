@@ -17,7 +17,7 @@ env:
 
 jobs:
   hygiene:
-    name: Clean-Room & License Firewall
+    name: Clean-Room, DAG & License Firewall
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,13 +25,19 @@ jobs:
           fetch-depth: 0
       - name: Run clean-room and leak guard
         run: python3 scripts/check_leaks.py
-      - name: Run public-readiness checks
-        run: python3 scripts/check_public_readiness.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Verify strictly acyclic workspace DAG
+        run: python3 scripts/check_dag.py
+      - name: Run public-readiness checks
+        run: python3 scripts/check_public_readiness.py
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check rustdoc warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
@@ -51,15 +57,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test workspace
+      - name: Test workspace (unit, integration & doctests)
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
+          cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
+          cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
+          cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
           cargo run -p weir-hpke --example handshake_demo
           cargo run -p weir-policy --example policy_sim
+          cargo run -p weir-helper-proto --example helper_ipc_demo
           cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
           cargo run -p telepane-session --example attended_session
@@ -82,15 +93,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test workspace
+      - name: Test workspace (unit, integration & doctests)
         run: cargo test --workspace
       - name: Smoke test CLI and examples
         run: |
-          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md
+          cargo run -p waybook-cli -- check projects/waybook/examples/network-diagnose.sop.md projects/waybook/examples/readonly-triage.sop.md projects/waybook/examples/multi-gate-remediation.sop.md
           cargo run -p waybook-cli -- run projects/waybook/examples/network-diagnose.sop.md --mock --approve
+          cargo run -p waybook-cli -- run projects/waybook/examples/readonly-triage.sop.md --mock
+          cargo run -p waybook-cli -- run projects/waybook/examples/multi-gate-remediation.sop.md --mock --approve
+          cargo run -p waybook-cordon --example network_sop_cordon
           cargo run -p cordon-mcp --example stdio_demo -- --self-test
+          cargo run -p cordon-tauri-bridge --example tauri_bridge_demo
           cargo run -p weir-hpke --example handshake_demo
           cargo run -p weir-policy --example policy_sim
+          cargo run -p weir-helper-proto --example helper_ipc_demo
           cargo run -p weir-manifest --example verify_release
           cargo run -p telepane-rtc --example loopback_session
           cargo run -p telepane-session --example attended_session

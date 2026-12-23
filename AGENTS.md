@@ -60,10 +60,12 @@ These articles are binding across all crates and sub-projects (`Cordon`, `Wayboo
 3. **Required Checks Before Commit / Push**:
    ```bash
    python3 scripts/check_leaks.py
+   python3 scripts/check_dag.py
    python3 scripts/check_public_readiness.py
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
    cargo deny check licenses bans sources
    ```
    When developing on a host without local `cargo`/`rustc`, carefully audit types, imports, lints, and `rustfmt` boundaries manually, then verify the GitHub Actions CI run turns green after push.

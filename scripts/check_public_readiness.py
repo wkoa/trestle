@@ -2,11 +2,15 @@
 """Verify that the Trestle monorepo is safe to transition from Private to Public.
 
 Checks:
-1. Required governance & license files exist.
-2. Working tree passes `scripts/check_leaks.py`.
-3. Full Git history (`git log --all -p`) contains no forbidden secrets,
+1. Required governance, documentation, and license files exist.
+2. Every sub-project under `projects/` has a README.md declaring maturity status.
+3. Every workspace crate inherits workspace metadata/lints, declares crates.io
+   packaging metadata (`description`, `keywords`, `categories`, `readme`,
+   `homepage`, `documentation`), and does not escape its crate root via
+   `include_str!` / `include_bytes!` with `..`.
+4. Full Git history (`git log --all -p`) contains no forbidden secrets,
    copyleft headers, RFC 1918 private IPs, or optional TRESTLE_EXTRA_DENY_PATTERNS.
-4. All Git commit author/committer emails match allowed public/noreply patterns
+5. All Git commit author/committer emails match allowed public/noreply patterns
    (unless overridden via TRESTLE_ALLOWED_EMAIL_REGEX).
 """
 
@@ -22,6 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 REQUIRED_FILES = [
     "AGENTS.md",
+    "CHANGELOG.md",
     "Cargo.toml",
     "CONTRIBUTING.md",
     "LICENSE-APACHE",
@@ -29,8 +34,13 @@ REQUIRED_FILES = [
     "README.md",
     "SECURITY.md",
     "deny.toml",
+    "docs/ARCHITECTURE.md",
+    "docs/TAURI-INTEGRATION.md",
     ".gitattributes",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
     "scripts/check_leaks.py",
+    "scripts/check_dag.py",
 ]
 
 # Reuse core forbidden patterns without embedding any organization-specific identifiers.
@@ -39,6 +49,8 @@ HISTORY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("agpl-license-header", re.compile(r"GNU AFFERO GENERAL PUBLIC LICENSE", re.IGNORECASE)),
+    ("gpl-license-header", re.compile(r"GNU GENERAL PUBLIC LICENSE", re.IGNORECASE)),
+    ("lgpl-license-header", re.compile(r"GNU LESSER GENERAL PUBLIC LICENSE", re.IGNORECASE)),
     (
         "rfc1918-private-ip",
         re.compile(
@@ -56,6 +68,24 @@ SKIP_DIFF_PATHS = {
     "LICENSE-APACHE",
     "deny.toml",
 }
+
+MATURITY_RE = re.compile(r"\b(?:Experimental|Alpha|Beta|Stable)\b")
+INCLUDE_ESCAPE_RE = re.compile(r'include_(?:str|bytes)!\s*\(\s*"[^"]*\.\.[/\\]')
+
+REQUIRED_CRATE_KEYS = [
+    "description =",
+    "version.workspace = true",
+    "edition.workspace = true",
+    "rust-version.workspace = true",
+    "license.workspace = true",
+    "repository.workspace = true",
+    "homepage.workspace = true",
+    "documentation =",
+    "readme =",
+    "keywords =",
+    "categories =",
+    "[lints]",
+]
 
 
 def load_extra_patterns() -> list[tuple[str, re.Pattern[str]]]:
@@ -89,6 +119,47 @@ def check_required_files() -> list[str]:
         if not (ROOT / rel).is_file():
             missing.append(f"missing required governance file: {rel}")
     return missing
+
+
+def check_subproject_readmes() -> list[str]:
+    issues: list[str] = []
+    projects_dir = ROOT / "projects"
+    if not projects_dir.is_dir():
+        return ["missing projects/ directory"]
+    for sub in sorted(p for p in projects_dir.iterdir() if p.is_dir()):
+        readme = sub / "README.md"
+        if not readme.is_file():
+            issues.append(f"sub-project projects/{sub.name} missing README.md")
+            continue
+        text = readme.read_text(encoding="utf-8", errors="replace")
+        if not MATURITY_RE.search(text):
+            issues.append(
+                f"sub-project projects/{sub.name}/README.md missing maturity status (Experimental/Alpha/Beta/Stable)"
+            )
+    return issues
+
+
+def check_crate_packaging_hygiene() -> list[str]:
+    issues: list[str] = []
+    projects_dir = ROOT / "projects"
+    for manifest in sorted(projects_dir.glob("*/*/Cargo.toml")):
+        rel = manifest.relative_to(ROOT).as_posix()
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+        for needle in REQUIRED_CRATE_KEYS:
+            if needle not in text:
+                issues.append(f"{rel}: missing required packaging field '{needle}'")
+        if "workspace = true" not in text.split("[lints]", 1)[-1]:
+            issues.append(f"{rel}: [lints] must inherit workspace = true")
+
+        crate_dir = manifest.parent
+        for rs_file in sorted(crate_dir.rglob("*.rs")):
+            rs_rel = rs_file.relative_to(ROOT).as_posix()
+            rs_text = rs_file.read_text(encoding="utf-8", errors="replace")
+            if INCLUDE_ESCAPE_RE.search(rs_text):
+                issues.append(
+                    f"{rs_rel}: include_str!/include_bytes! escapes crate root with '..'"
+                )
+    return issues
 
 
 def check_commit_emails() -> list[str]:
@@ -142,10 +213,34 @@ def check_git_history(rules: list[tuple[str, re.Pattern[str]]]) -> list[str]:
     return issues
 
 
+def check_commit_messages(rules: list[tuple[str, re.Pattern[str]]]) -> list[str]:
+    if not (ROOT / ".git").exists():
+        return []
+    raw = run_git("log", "--all", "--format=%x1e%H%n%B")
+    issues: list[str] = []
+    for record in raw.split("\x1e"):
+        record = record.strip()
+        if not record:
+            continue
+        lines = record.splitlines()
+        sha = lines[0][:8]
+        for body_line in lines[1:]:
+            for rule_name, pattern in rules:
+                if pattern.search(body_line):
+                    issues.append(
+                        f"commit message {sha}: matched rule '{rule_name}'"
+                    )
+    return issues
+
+
 def main() -> int:
+    rules = HISTORY_PATTERNS + load_extra_patterns()
     issues = check_required_files()
+    issues.extend(check_subproject_readmes())
+    issues.extend(check_crate_packaging_hygiene())
     issues.extend(check_commit_emails())
-    issues.extend(check_git_history(HISTORY_PATTERNS + load_extra_patterns()))
+    issues.extend(check_commit_messages(rules))
+    issues.extend(check_git_history(rules))
 
     if issues:
         print("Public-readiness check FAILED:", file=sys.stderr)
@@ -153,7 +248,10 @@ def main() -> int:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
-    print("Public-readiness check passed (governance, commit emails, full git history clean).")
+    print(
+        "Public-readiness check passed "
+        "(governance, READMEs, crate packaging, commit emails, full git history clean)."
+    )
     return 0
 
 
