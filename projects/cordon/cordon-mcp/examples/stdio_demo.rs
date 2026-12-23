@@ -38,7 +38,8 @@ impl ActionHandler for InspectLinksAction {
                 "type": "object",
                 "properties": {
                     "include_metrics": { "type": "boolean" }
-                }
+                },
+                "additionalProperties": false
             }),
         }
     }
@@ -84,7 +85,8 @@ impl ActionHandler for ApplySplitRouteAction {
                 "properties": {
                     "prefix": { "type": "string" },
                     "next_hop": { "type": "string" }
-                }
+                },
+                "additionalProperties": false
             }),
         }
     }
@@ -165,15 +167,18 @@ impl RpcClient {
     }
 }
 
-fn build_demo_server() -> (McpServer, Arc<ConsentAuthority>, Arc<AuditLog>) {
+type DemoServer = (McpServer, Arc<ConsentAuthority>, Arc<AuditLog>);
+
+fn build_demo_server() -> Result<DemoServer, Box<dyn Error>> {
     let consent = Arc::new(ConsentAuthority::generate());
     let audit = Arc::new(AuditLog::new());
     let mut registry = ActionRegistry::new(Arc::clone(&consent), Arc::clone(&audit));
-    registry.register(Arc::new(InspectLinksAction));
-    registry.register(Arc::new(ApplySplitRouteAction));
-    registry.register(Arc::new(ExportRawKeysAction));
-    let server = McpServer::new("cordon-stdio-demo", "0.1.0", Arc::new(registry));
-    (server, consent, audit)
+    registry.register(Arc::new(InspectLinksAction))?;
+    registry.register(Arc::new(ApplySplitRouteAction))?;
+    registry.register(Arc::new(ExportRawKeysAction))?;
+    let server = McpServer::new("cordon-stdio-demo", "0.1.0", Arc::new(registry))
+        .with_strict_lifecycle(true);
+    Ok((server, consent, audit))
 }
 
 fn demo_context() -> ExecutionContext {
@@ -207,12 +212,12 @@ async fn run_self_test(
         server.serve_io(&server_ctx, reader, server_write).await
     });
 
-    // 1. MCP initialize + initialized notification
+    // 1. MCP initialize + initialized notification + ping
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
-        "params": {}
+        "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
     });
     let init_resp = client.call(&init_req).await?;
     let init_result = init_resp.result.ok_or("initialize returned no result")?;
@@ -220,18 +225,23 @@ async fn run_self_test(
         .as_str()
         .ok_or("missing protocolVersion")?;
     if version != MCP_PROTOCOL_VERSION {
-        let msg = format!("unexpected protocolVersion: {version}");
-        return Err(msg.into());
+        return Err(format!("unexpected protocolVersion: {version}").into());
     }
-    println!("[1/6] initialize -> protocolVersion={version}");
+    client
+        .notify(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await?;
+    let ping_resp = client
+        .call(&json!({ "jsonrpc": "2.0", "id": "ping-1", "method": "ping" }))
+        .await?;
+    if ping_resp.result != Some(json!({})) {
+        return Err("ping returned unexpected payload".into());
+    }
+    println!("[1/6] initialize + ping -> protocolVersion={version}");
 
-    let initialized_note = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    client.notify(&initialized_note).await?;
-
-    // 2. Discover tools and risk tiers
+    // 2. Discover authorized tools (L3 keys.export_raw is filtered out for zero disclosure)
     let list_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -240,15 +250,20 @@ async fn run_self_test(
     });
     let list_resp = client.call(&list_req).await?;
     let list_result = list_resp.result.ok_or("tools/list returned no result")?;
-    let tool_count = list_result["tools"]
+    let tools = list_result["tools"]
         .as_array()
-        .map(Vec::len)
         .ok_or("tools/list missing tools array")?;
-    if tool_count != 3 {
-        let msg = format!("expected 3 tools, got {tool_count}");
-        return Err(msg.into());
+    if tools.len() != 2 {
+        return Err(format!(
+            "expected 2 authorized tools (L3 filtered), got {}",
+            tools.len()
+        )
+        .into());
     }
-    println!("[2/6] tools/list -> {tool_count} actions registered");
+    println!(
+        "[2/6] tools/list -> {} authorized tools exposed (L3 filtered)",
+        tools.len()
+    );
 
     // 3. L0 read-only action succeeds automatically within effective scope
     let l0_req = json!({
@@ -262,9 +277,9 @@ async fn run_self_test(
     });
     let l0_resp = client.call(&l0_req).await?;
     let l0_result = l0_resp.result.ok_or("L0 net.inspect_links failed")?;
-    let l0_seq = l0_result["meta"]["auditSeq"]
+    let l0_seq = l0_result["_meta"]["auditSeq"]
         .as_u64()
-        .ok_or("missing auditSeq for L0 call")?;
+        .ok_or("missing _meta.auditSeq for L0 call")?;
     println!("[3/6] L0 net.inspect_links -> allowed (audit_seq={l0_seq})");
 
     // 4. L2 action without consent ticket returns a signed-consent challenge
@@ -284,23 +299,28 @@ async fn run_self_test(
     let l2_blocked = client.call(&l2_challenge_req).await?;
     let l2_err = l2_blocked.error.ok_or("expected L2 consent challenge")?;
     if l2_err.code != CONSENT_REQUIRED_ERROR_CODE {
-        let code = l2_err.code;
-        let msg = format!("expected {CONSENT_REQUIRED_ERROR_CODE}, got {code}");
-        return Err(msg.into());
+        return Err(format!(
+            "expected {CONSENT_REQUIRED_ERROR_CODE}, got {}",
+            l2_err.code
+        )
+        .into());
     }
     let challenge_val = l2_err.data.ok_or("missing ConsentChallenge payload")?;
     let challenge: ConsentChallenge = serde_json::from_value(challenge_val)?;
-    let code = l2_err.code;
     let digest: String = challenge.params_digest.chars().take(16).collect();
-    println!("[4/6] L2 challenge: net.apply_split_route (code={code}, sha256={digest}...)");
+    println!(
+        "[4/6] L2 challenge: net.apply_split_route (code={}, sha256={digest}...)",
+        l2_err.code
+    );
 
-    // 5. Human signs a single-use Ed25519 ConsentTicket bound to exact parameters
-    let ticket = consent.issue(
+    // 5. Human signs a single-use Ed25519 ConsentTicket bound to exact parameters & agent
+    let ticket = consent.issue_for_agent(
         &challenge.action,
         &l2_params,
         &ctx.principal.id,
+        challenge.agent_id,
         Duration::seconds(60),
-    );
+    )?;
     let nonce = ticket.nonce;
     let l2_approved_req = json!({
         "jsonrpc": "2.0",
@@ -308,10 +328,9 @@ async fn run_self_test(
         "method": "tools/call",
         "params": {
             "name": "net.apply_split_route",
-            "arguments": {
-                "prefix": "198.51.100.0/24",
-                "next_hop": "192.0.2.1",
-                "_cordon_consent": ticket
+            "arguments": l2_params,
+            "_meta": {
+                "cordon_consent": ticket
             }
         }
     });
@@ -323,12 +342,14 @@ async fn run_self_test(
     if !applied {
         return Err("expected applied=true from net.apply_split_route".into());
     }
-    let l2_seq = l2_result["meta"]["auditSeq"]
+    let l2_seq = l2_result["_meta"]["auditSeq"]
         .as_u64()
-        .ok_or("missing auditSeq for L2 call")?;
-    println!("[5/6] L2 signed & allowed (nonce={nonce}, audit_seq={l2_seq})");
+        .ok_or("missing _meta.auditSeq for L2 call")?;
+    println!(
+        "[5/6] L2 signed & allowed via _meta.cordon_consent (nonce={nonce}, audit_seq={l2_seq})"
+    );
 
-    // 6. L3 forbidden action is always hard-denied
+    // 6. L3 forbidden action is always hard-denied even if invoked directly by name
     let l3_req = json!({
         "jsonrpc": "2.0",
         "id": 6,
@@ -341,12 +362,16 @@ async fn run_self_test(
     let l3_resp = client.call(&l3_req).await?;
     let l3_err = l3_resp.error.ok_or("expected L3 hard-deny error")?;
     if l3_err.code != PERMISSION_DENIED_ERROR_CODE {
-        let code = l3_err.code;
-        let msg = format!("expected {PERMISSION_DENIED_ERROR_CODE}, got {code}");
-        return Err(msg.into());
+        return Err(format!(
+            "expected {PERMISSION_DENIED_ERROR_CODE}, got {}",
+            l3_err.code
+        )
+        .into());
     }
-    let l3_code = l3_err.code;
-    println!("[6/6] L3 keys.export_raw -> hard-denied (code={l3_code})");
+    println!(
+        "[6/6] L3 keys.export_raw -> hard-denied (code={})",
+        l3_err.code
+    );
 
     // Clean EOF shutdown and tamper-evident audit chain verification
     client.close().await?;
@@ -358,19 +383,19 @@ async fn run_self_test(
         return Err("audit log hash chain verification failed".into());
     }
     if entries.len() != 4 {
-        let count = entries.len();
-        let msg = format!("expected 4 audit entries, got {count}");
-        return Err(msg.into());
+        return Err(format!("expected 4 audit entries, got {}", entries.len()).into());
     }
-    let count = entries.len();
-    println!("Audit chain verified: {count} entries, intact={chain_valid}");
+    println!(
+        "Audit chain verified: {} entries, intact={chain_valid}",
+        entries.len()
+    );
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let (server, consent, audit) = build_demo_server();
+    let (server, consent, audit) = build_demo_server()?;
     let ctx = demo_context();
 
     match args.as_slice() {

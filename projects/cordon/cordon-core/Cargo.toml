@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/cordon-core"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["authorization", "zero-trust", "hitl", "audit-log", "ed25519"]
+categories = ["authentication", "cryptography"]
 
 [lints]
 workspace = true
@@ -23,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

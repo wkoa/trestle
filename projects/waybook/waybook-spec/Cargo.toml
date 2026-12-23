@@ -6,11 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/waybook-spec"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["sop", "runbook", "markdown", "workflow", "agent"]
+categories = ["parser-implementations", "config"]
 
 [lints]
 workspace = true
 
 [dependencies]
+hex.workspace = true
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true

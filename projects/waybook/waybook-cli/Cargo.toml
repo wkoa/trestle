@@ -6,10 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/waybook-cli"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["sop", "runbook", "cli", "workflow", "agent"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "waybook"
+path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true

@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/waybook-cordon"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["sop", "cordon", "hitl", "authorization", "agent"]
+categories = ["authentication", "asynchronous"]
 
 [lints]
 workspace = true
@@ -15,6 +20,8 @@ workspace = true
 async-trait.workspace = true
 cordon-core.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
 waybook-runtime.workspace = true
 waybook-spec.workspace = true
 

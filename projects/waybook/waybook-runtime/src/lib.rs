@@ -1,364 +1,152 @@
 //! Waybook Runtime: executes [`waybook_spec::SopSpec`] workflows with
-//! deterministic tools, bounded agentic reasoning hooks, serializable
+//! deterministic tools, bounded agentic reasoning hooks, cryptographically bound
 //! human-gate suspend/resume checkpoints, and structured execution traces.
+//!
+//! # Example
+//!
+//! ```rust
+//! use async_trait::async_trait;
+//! use serde_json::{json, Value};
+//! use waybook_runtime::{
+//!     HumanDecision, RunState, SopRunner, StepExecutionError, StepExecutionOutput,
+//!     StepExecutor, StepInvocation,
+//! };
+//! use waybook_spec::{parse_sop, SopStep};
+//!
+//! struct DemoExecutor;
+//!
+//! #[async_trait]
+//! impl StepExecutor for DemoExecutor {
+//!     async fn run_tool(
+//!         &self,
+//!         _invocation: &StepInvocation,
+//!         tool: &str,
+//!         _input: &Value,
+//!     ) -> Result<StepExecutionOutput, StepExecutionError> {
+//!         Ok(json!({ "tool": tool, "ok": true }).into())
+//!     }
+//!
+//!     async fn run_agent(
+//!         &self,
+//!         _invocation: &StepInvocation,
+//!         step: &SopStep,
+//!         _context: &Value,
+//!     ) -> Result<StepExecutionOutput, StepExecutionError> {
+//!         Ok(json!({ "summary": step.id }).into())
+//!     }
+//! }
+//!
+//! let sop_md = concat!(
+//!     "---\n",
+//!     "id: sop-doc-demo\n",
+//!     "title: \"Doc Demo\"\n",
+//!     "version: \"1.0.0\"\n",
+//!     "owner: \"@ops\"\n",
+//!     "review_cycle_days: 30\n",
+//!     "allowed_tools: [diag.check]\n",
+//!     "---\n\n",
+//!     "## Step check: Check\n",
+//!     "- kind: deterministic\n",
+//!     "- tool: diag.check\n\n",
+//!     "Run check.\n\n",
+//!     "## Step confirm: Confirm\n",
+//!     "- kind: human_gate\n\n",
+//!     "Approve.\n",
+//! );
+//! let spec = parse_sop(sop_md).expect("valid SOP");
+//! let runner = SopRunner::new(DemoExecutor);
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread()
+//!     .enable_all()
+//!     .build()
+//!     .expect("runtime");
+//! rt.block_on(async {
+//!     let (paused, cp) = runner.start(&spec, json!({})).await.expect("start");
+//!     assert!(matches!(paused.state, RunState::Suspended { .. }));
+//!     let (done, next_cp) = runner
+//!         .resume(&spec, cp.expect("checkpoint"), HumanDecision::approve("alice@example.com"))
+//!         .await
+//!         .expect("resume");
+//!     assert_eq!(done.state, RunState::Completed);
+//!     assert!(next_cp.is_none());
+//! });
+//! ```
 
-use std::collections::BTreeSet;
-use std::fmt;
+pub mod executor;
+pub mod runner;
+pub mod types;
 
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use thiserror::Error;
-use uuid::Uuid;
-use waybook_spec::{SopSpec, SopStep, StepKind};
-
-/// Execution status of an individual SOP step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepOutcome {
-    Succeeded,
-    Failed { error: String },
-    ApprovedByHuman { approver: String },
-    RejectedByHuman { approver: String, reason: String },
-}
-
-/// Recorded execution record for one step — feeds Waybook's drift detector.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StepTrace {
-    pub step_id: String,
-    pub kind: StepKind,
-    pub tool: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
-    pub outcome: StepOutcome,
-    pub output: Value,
-    pub human_intervened: bool,
-    pub intervention_note: Option<String>,
-}
-
-/// Complete trace emitted by a single SOP execution run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExecutionTrace {
-    pub run_id: Uuid,
-    pub sop_id: String,
-    pub sop_version: String,
-    pub state: RunState,
-    pub steps: Vec<StepTrace>,
-}
-
-/// High-level lifecycle state of an SOP run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunState {
-    Completed,
-    Suspended { step_id: String, prompt: String },
-    Escalated { step_id: String, reason: String },
-}
-
-/// Serializable checkpoint persisted while awaiting a human decision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunCheckpoint {
-    pub run_id: Uuid,
-    pub sop_id: String,
-    pub sop_version: String,
-    pub next_step_index: usize,
-    pub context: Value,
-    pub steps: Vec<StepTrace>,
-}
-
-/// Human decision submitted to resume a suspended `human_gate` step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HumanDecision {
-    pub approver: String,
-    pub approved: bool,
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Error)]
-pub enum RuntimeError {
-    #[error("step '{step_id}' attempted to invoke non-allowlisted tool '{tool}'")]
-    ToolNotAllowlisted { step_id: String, tool: String },
-    #[error("checkpoint belongs to SOP '{found}', expected '{expected}'")]
-    SopMismatch { expected: String, found: String },
-    #[error("checkpoint step index {0} is out of bounds")]
-    InvalidCheckpoint(usize),
-}
-
-/// Decoupled execution port implemented by Cordon, MCP clients, or mock harnesses.
-#[async_trait]
-pub trait StepExecutor: Send + Sync {
-    async fn run_tool(&self, tool: &str, input: &Value) -> Result<Value, String>;
-    async fn run_agent(&self, step: &SopStep, context: &Value) -> Result<Value, String>;
-}
-
-/// Hybrid SOP execution engine supporting suspend/resume on human gates.
-pub struct SopRunner<E> {
-    executor: E,
-}
-
-impl<E> fmt::Debug for SopRunner<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SopRunner").finish_non_exhaustive()
-    }
-}
-
-impl<E: StepExecutor> SopRunner<E> {
-    pub fn new(executor: E) -> Self {
-        Self { executor }
-    }
-
-    pub async fn start(
-        &self,
-        spec: &SopSpec,
-        initial_context: Value,
-    ) -> Result<(ExecutionTrace, Option<RunCheckpoint>), RuntimeError> {
-        let checkpoint = RunCheckpoint {
-            run_id: Uuid::new_v4(),
-            sop_id: spec.id.clone(),
-            sop_version: spec.version.clone(),
-            next_step_index: 0,
-            context: initial_context,
-            steps: Vec::new(),
-        };
-        self.drive(spec, checkpoint).await
-    }
-
-    pub async fn resume(
-        &self,
-        spec: &SopSpec,
-        mut checkpoint: RunCheckpoint,
-        decision: HumanDecision,
-    ) -> Result<(ExecutionTrace, Option<RunCheckpoint>), RuntimeError> {
-        if checkpoint.sop_id != spec.id {
-            return Err(RuntimeError::SopMismatch {
-                expected: spec.id.clone(),
-                found: checkpoint.sop_id,
-            });
-        }
-        let step = spec
-            .steps
-            .get(checkpoint.next_step_index)
-            .ok_or(RuntimeError::InvalidCheckpoint(checkpoint.next_step_index))?;
-        let now = Utc::now();
-
-        if !decision.approved {
-            let reason = decision
-                .note
-                .clone()
-                .unwrap_or_else(|| "rejected at human gate".into());
-            checkpoint.steps.push(StepTrace {
-                step_id: step.id.clone(),
-                kind: step.kind,
-                tool: None,
-                started_at: now,
-                finished_at: now,
-                outcome: StepOutcome::RejectedByHuman {
-                    approver: decision.approver,
-                    reason: reason.clone(),
-                },
-                output: json!({ "approved": false }),
-                human_intervened: true,
-                intervention_note: decision.note,
-            });
-            let trace = ExecutionTrace {
-                run_id: checkpoint.run_id,
-                sop_id: spec.id.clone(),
-                sop_version: spec.version.clone(),
-                state: RunState::Escalated {
-                    step_id: step.id.clone(),
-                    reason,
-                },
-                steps: checkpoint.steps,
-            };
-            return Ok((trace, None));
-        }
-
-        checkpoint.steps.push(StepTrace {
-            step_id: step.id.clone(),
-            kind: step.kind,
-            tool: None,
-            started_at: now,
-            finished_at: now,
-            outcome: StepOutcome::ApprovedByHuman {
-                approver: decision.approver,
-            },
-            output: json!({ "approved": true }),
-            human_intervened: decision.note.is_some(),
-            intervention_note: decision.note,
-        });
-        checkpoint.next_step_index += 1;
-        self.drive(spec, checkpoint).await
-    }
-
-    async fn drive(
-        &self,
-        spec: &SopSpec,
-        mut cp: RunCheckpoint,
-    ) -> Result<(ExecutionTrace, Option<RunCheckpoint>), RuntimeError> {
-        let allowed: BTreeSet<&str> = spec.allowed_tools.iter().map(String::as_str).collect();
-
-        while cp.next_step_index < spec.steps.len() {
-            let step = &spec.steps[cp.next_step_index];
-            match step.kind {
-                StepKind::HumanGate => {
-                    let trace = ExecutionTrace {
-                        run_id: cp.run_id,
-                        sop_id: spec.id.clone(),
-                        sop_version: spec.version.clone(),
-                        state: RunState::Suspended {
-                            step_id: step.id.clone(),
-                            prompt: step.instructions.clone(),
-                        },
-                        steps: cp.steps.clone(),
-                    };
-                    return Ok((trace, Some(cp)));
-                }
-                StepKind::Deterministic => {
-                    let tool = step.tool.as_deref().unwrap_or_default();
-                    if !allowed.contains(tool) {
-                        return Err(RuntimeError::ToolNotAllowlisted {
-                            step_id: step.id.clone(),
-                            tool: tool.to_string(),
-                        });
-                    }
-                    let started_at = Utc::now();
-                    let result = self.executor.run_tool(tool, &cp.context).await;
-                    let finished_at = Utc::now();
-                    match result {
-                        Ok(out) => {
-                            merge_output(&mut cp.context, &step.id, out.clone());
-                            cp.steps.push(StepTrace {
-                                step_id: step.id.clone(),
-                                kind: step.kind,
-                                tool: Some(tool.to_string()),
-                                started_at,
-                                finished_at,
-                                outcome: StepOutcome::Succeeded,
-                                output: out,
-                                human_intervened: false,
-                                intervention_note: None,
-                            });
-                        }
-                        Err(error) => {
-                            cp.steps.push(StepTrace {
-                                step_id: step.id.clone(),
-                                kind: step.kind,
-                                tool: Some(tool.to_string()),
-                                started_at,
-                                finished_at,
-                                outcome: StepOutcome::Failed {
-                                    error: error.clone(),
-                                },
-                                output: Value::Null,
-                                human_intervened: false,
-                                intervention_note: None,
-                            });
-                            return Ok((
-                                ExecutionTrace {
-                                    run_id: cp.run_id,
-                                    sop_id: spec.id.clone(),
-                                    sop_version: spec.version.clone(),
-                                    state: RunState::Escalated {
-                                        step_id: step.id.clone(),
-                                        reason: error,
-                                    },
-                                    steps: cp.steps,
-                                },
-                                None,
-                            ));
-                        }
-                    }
-                }
-                StepKind::Agentic => {
-                    let started_at = Utc::now();
-                    let result = self.executor.run_agent(step, &cp.context).await;
-                    let finished_at = Utc::now();
-                    match result {
-                        Ok(out) => {
-                            merge_output(&mut cp.context, &step.id, out.clone());
-                            cp.steps.push(StepTrace {
-                                step_id: step.id.clone(),
-                                kind: step.kind,
-                                tool: step.tool.clone(),
-                                started_at,
-                                finished_at,
-                                outcome: StepOutcome::Succeeded,
-                                output: out,
-                                human_intervened: false,
-                                intervention_note: None,
-                            });
-                        }
-                        Err(error) => {
-                            cp.steps.push(StepTrace {
-                                step_id: step.id.clone(),
-                                kind: step.kind,
-                                tool: step.tool.clone(),
-                                started_at,
-                                finished_at,
-                                outcome: StepOutcome::Failed {
-                                    error: error.clone(),
-                                },
-                                output: Value::Null,
-                                human_intervened: false,
-                                intervention_note: None,
-                            });
-                            return Ok((
-                                ExecutionTrace {
-                                    run_id: cp.run_id,
-                                    sop_id: spec.id.clone(),
-                                    sop_version: spec.version.clone(),
-                                    state: RunState::Escalated {
-                                        step_id: step.id.clone(),
-                                        reason: error,
-                                    },
-                                    steps: cp.steps,
-                                },
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            cp.next_step_index += 1;
-        }
-
-        Ok((
-            ExecutionTrace {
-                run_id: cp.run_id,
-                sop_id: spec.id.clone(),
-                sop_version: spec.version.clone(),
-                state: RunState::Completed,
-                steps: cp.steps,
-            },
-            None,
-        ))
-    }
-}
-
-fn merge_output(context: &mut Value, step_id: &str, output: Value) {
-    if let Some(obj) = context.as_object_mut() {
-        obj.insert(step_id.to_string(), output);
-    }
-}
+pub use executor::{StepExecutionError, StepExecutionOutput, StepExecutor, StepInvocation};
+pub use runner::SopRunner;
+pub use types::{
+    ExecutionTrace, HumanDecision, RunCheckpoint, RunState, RuntimeError, StepOutcome, StepTrace,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use waybook_spec::parse_sop;
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+    use waybook_spec::{parse_sop, Obligation, RiskTier, SopSpec, SopStep, StepKind};
 
     use super::*;
 
-    struct MockExecutor;
+    struct MockExecutor {
+        fail_tool: Option<String>,
+        consent_tool: Option<String>,
+    }
+
+    impl MockExecutor {
+        fn ok() -> Self {
+            Self {
+                fail_tool: None,
+                consent_tool: None,
+            }
+        }
+    }
 
     #[async_trait]
     impl StepExecutor for MockExecutor {
-        async fn run_tool(&self, tool: &str, _input: &Value) -> Result<Value, String> {
-            Ok(json!({ "tool": tool, "status": "ok" }))
+        async fn run_tool(
+            &self,
+            invocation: &StepInvocation,
+            tool: &str,
+            _input: &Value,
+        ) -> Result<StepExecutionOutput, StepExecutionError> {
+            if self.consent_tool.as_deref() == Some(tool) {
+                return Err(StepExecutionError::ConsentRequired {
+                    action: tool.to_string(),
+                    summary: format!("approve {tool}"),
+                    params_digest: "deadbeef".into(),
+                    principal_id: "alice@example.com".into(),
+                });
+            }
+            if self.fail_tool.as_deref() == Some(tool) {
+                return Err(StepExecutionError::ToolFailed(format!("{tool} timed out")));
+            }
+            Ok(StepExecutionOutput {
+                value: json!({
+                    "tool": tool,
+                    "step_id": invocation.step_id,
+                    "status": "ok"
+                }),
+                audit_seq: Some(42),
+                audit_hash: Some("0123456789abcdef".into()),
+                consent_nonce: Some("nonce-123".into()),
+            })
         }
 
-        async fn run_agent(&self, step: &SopStep, _context: &Value) -> Result<Value, String> {
-            Ok(json!({ "summary": format!("analyzed {}", step.id) }))
+        async fn run_agent(
+            &self,
+            invocation: &StepInvocation,
+            step: &SopStep,
+            _context: &Value,
+        ) -> Result<StepExecutionOutput, StepExecutionError> {
+            Ok(json!({
+                "summary": format!("analyzed {}", step.id),
+                "allowed_count": invocation.allowed_tools.len(),
+            })
+            .into())
         }
     }
 
@@ -367,55 +155,458 @@ id: sop-demo
 title: "Demo SOP"
 version: "1.0.0"
 owner: "@ops"
-allowed_tools: [diag.check, diag.fix]
+review_cycle_days: 30
+risk_tier: l2_human_consent
+allowed_tools: [diag.check, diag.optional, diag.fix]
 ---
 
 ## Step check: Check State
 - kind: deterministic
+- obligation: MUST
 - tool: diag.check
 
 Run diagnostics.
 
+## Step optional_probe: Optional Telemetry
+- kind: deterministic
+- obligation: SHOULD
+- tool: diag.optional
+
+Collect optional extra metrics.
+
 ## Step confirm: Confirm Fix
 - kind: human_gate
+- obligation: MUST
 
 Approve applying fix.
 
 ## Step fix: Apply Fix
 - kind: deterministic
+- obligation: MUST
 - tool: diag.fix
 
 Apply fix.
 "#;
 
     #[tokio::test]
-    async fn suspends_at_human_gate_and_resumes_to_completion() {
+    async fn suspends_at_human_gate_and_resumes_with_audit_linkage() {
         let spec = parse_sop(SOP_MD).unwrap();
-        let runner = SopRunner::new(MockExecutor);
+        let runner = SopRunner::new(MockExecutor::ok());
 
         let (paused, cp) = runner.start(&spec, json!({})).await.unwrap();
-        let expected_state = RunState::Suspended {
-            step_id: "confirm".into(),
-            prompt: "Approve applying fix.".into(),
-        };
-        assert_eq!(paused.state, expected_state);
-        let serialized = serde_json::to_string(&cp.unwrap()).unwrap();
+        assert_eq!(
+            paused.state,
+            RunState::Suspended {
+                step_id: "confirm".into(),
+                prompt: "Approve applying fix.".into(),
+            }
+        );
+        let cp = cp.unwrap();
+        assert_eq!(cp.suspended_step_id, "confirm");
+        assert_eq!(cp.spec_digest, spec.digest());
+
+        let serialized = serde_json::to_string(&cp).unwrap();
         let restored: RunCheckpoint = serde_json::from_str(&serialized).unwrap();
 
-        let (done, next_cp) = runner
+        // Routine approval note MUST NOT set human_intervened = true.
+        let decision =
+            HumanDecision::approve("alice@example.com").with_note("looks good per change ticket");
+        let (done, next_cp) = runner.resume(&spec, restored, decision).await.unwrap();
+        assert_eq!(done.state, RunState::Completed);
+        assert!(next_cp.is_none());
+        assert_eq!(done.steps.len(), 4);
+        assert_eq!(done.steps[0].audit_seq, Some(42));
+        assert_eq!(
+            done.steps[0].audit_hash.as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(done.steps[0].consent_nonce.as_deref(), Some("nonce-123"));
+        assert!(!done.steps[2].human_intervened);
+        assert_eq!(
+            done.steps[2].intervention_note.as_deref(),
+            Some("looks good per change ticket")
+        );
+    }
+
+    #[tokio::test]
+    async fn human_override_and_rejection_set_human_intervened() {
+        let spec = parse_sop(SOP_MD).unwrap();
+        let runner = SopRunner::new(MockExecutor::ok());
+
+        let (_, cp) = runner.start(&spec, json!({})).await.unwrap();
+        let cp = cp.unwrap();
+        let (override_done, _) = runner
             .resume(
                 &spec,
-                restored,
-                HumanDecision {
-                    approver: "alice@example.com".into(),
-                    approved: true,
-                    note: None,
-                },
+                cp.clone(),
+                HumanDecision::approve("alice@example.com")
+                    .with_note("manually flushed cache first")
+                    .with_override(true),
             )
             .await
             .unwrap();
-        assert_eq!(done.state, RunState::Completed);
+        assert!(override_done.steps[2].human_intervened);
+
+        let (rejected, next_cp) = runner
+            .resume(
+                &spec,
+                cp,
+                HumanDecision::reject("bob@example.com", "maintenance window closed"),
+            )
+            .await
+            .unwrap();
         assert!(next_cp.is_none());
-        assert_eq!(done.steps.len(), 3);
+        assert!(
+            matches!(rejected.state, RunState::Escalated { ref step_id, .. } if step_id == "confirm")
+        );
+        assert!(rejected.steps[2].human_intervened);
+        assert!(matches!(
+            rejected.steps[2].outcome,
+            StepOutcome::RejectedByHuman { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_tampered_checkpoint_digest_version_step_kind_and_empty_approver() {
+        let spec = parse_sop(SOP_MD).unwrap();
+        let runner = SopRunner::new(MockExecutor::ok());
+        let (_, cp) = runner.start(&spec, json!({})).await.unwrap();
+        let cp = cp.unwrap();
+
+        // Modified SOP (TOCTOU edit between suspend and resume).
+        let edited_spec =
+            parse_sop(&SOP_MD.replace("Apply fix.", "Apply unrestricted fix.")).unwrap();
+        let err = runner
+            .resume(
+                &edited_spec,
+                cp.clone(),
+                HumanDecision::approve("alice@example.com"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::SpecDigestMismatch { .. }));
+
+        // Version mismatch.
+        let mut wrong_ver = cp.clone();
+        wrong_ver.sop_version = "2.0.0".into();
+        assert!(matches!(
+            runner
+                .resume(
+                    &spec,
+                    wrong_ver,
+                    HumanDecision::approve("alice@example.com")
+                )
+                .await
+                .unwrap_err(),
+            RuntimeError::VersionMismatch { .. }
+        ));
+
+        // Wrong suspended_step_id.
+        let mut wrong_step = cp.clone();
+        wrong_step.suspended_step_id = "fix".into();
+        assert!(matches!(
+            runner
+                .resume(
+                    &spec,
+                    wrong_step,
+                    HumanDecision::approve("alice@example.com")
+                )
+                .await
+                .unwrap_err(),
+            RuntimeError::StepMismatch { .. }
+        ));
+
+        // Pointing checkpoint at a non-human-gate step.
+        let mut not_gate = cp.clone();
+        not_gate.next_step_index = 3;
+        not_gate.suspended_step_id = "fix".into();
+        assert!(matches!(
+            runner
+                .resume(&spec, not_gate, HumanDecision::approve("alice@example.com"))
+                .await
+                .unwrap_err(),
+            RuntimeError::CheckpointNotHumanGate { step_id, actual_kind: StepKind::Deterministic }
+                if step_id == "fix"
+        ));
+
+        // Blank approver rejected.
+        assert_eq!(
+            runner
+                .resume(&spec, cp, HumanDecision::approve("   "))
+                .await
+                .unwrap_err(),
+            RuntimeError::MissingApprover
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_non_object_initial_context() {
+        let spec = parse_sop(SOP_MD).unwrap();
+        let runner = SopRunner::new(MockExecutor::ok());
+        let err = runner
+            .start(&spec, json!(["not", "an", "object"]))
+            .await
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::InvalidInitialContext);
+    }
+
+    #[tokio::test]
+    async fn enforces_allowed_tools_on_both_deterministic_and_agentic_steps() {
+        let runner = SopRunner::new(MockExecutor::ok());
+
+        let det_spec = SopSpec {
+            id: "sop-det-escape".into(),
+            title: "Det Escape".into(),
+            version: "1.0.0".into(),
+            owner: "@ops".into(),
+            review_cycle_days: 30,
+            risk_tier: RiskTier::L0ReadOnly,
+            allowed_tools: vec!["diag.check".into()],
+            triggers: vec![],
+            escalation: None,
+            steps: vec![SopStep {
+                id: "bad_det".into(),
+                title: "Bad Det".into(),
+                kind: StepKind::Deterministic,
+                obligation: Obligation::Must,
+                tool: Some("shell.exec".into()),
+                instructions: "Attempt unallowlisted deterministic tool.".into(),
+            }],
+        };
+        assert_eq!(
+            runner.start(&det_spec, json!({})).await.unwrap_err(),
+            RuntimeError::ToolNotAllowlisted {
+                step_id: "bad_det".into(),
+                tool: "shell.exec".into(),
+            }
+        );
+
+        let agentic_spec = SopSpec {
+            id: "sop-agent-escape".into(),
+            title: "Agent Escape".into(),
+            version: "1.0.0".into(),
+            owner: "@ops".into(),
+            review_cycle_days: 30,
+            risk_tier: RiskTier::L0ReadOnly,
+            allowed_tools: vec!["diag.check".into()],
+            triggers: vec![],
+            escalation: None,
+            steps: vec![SopStep {
+                id: "bad_agent".into(),
+                title: "Bad Agent".into(),
+                kind: StepKind::Agentic,
+                obligation: Obligation::Must,
+                tool: Some("shell.exec".into()),
+                instructions: "Attempt unallowlisted agentic tool.".into(),
+            }],
+        };
+        assert_eq!(
+            runner.start(&agentic_spec, json!({})).await.unwrap_err(),
+            RuntimeError::ToolNotAllowlisted {
+                step_id: "bad_agent".into(),
+                tool: "shell.exec".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn respects_obligation_soft_fail_and_must_escalation_and_consent_required() {
+        let spec = parse_sop(SOP_MD).unwrap();
+
+        // SHOULD step fails -> soft_failed, continues to human_gate!
+        let soft_runner = SopRunner::new(MockExecutor {
+            fail_tool: Some("diag.optional".into()),
+            consent_tool: None,
+        });
+        let (paused, cp) = soft_runner.start(&spec, json!({})).await.unwrap();
+        assert!(
+            matches!(paused.state, RunState::Suspended { ref step_id, .. } if step_id == "confirm")
+        );
+        assert!(matches!(
+            paused.steps[1].outcome,
+            StepOutcome::SoftFailed { .. }
+        ));
+        assert!(cp.is_some());
+
+        // MUST step fails -> escalates with preserved failure context.
+        let must_runner = SopRunner::new(MockExecutor {
+            fail_tool: Some("diag.check".into()),
+            consent_tool: None,
+        });
+        let (escalated, cp) = must_runner.start(&spec, json!({})).await.unwrap();
+        assert!(cp.is_none());
+        assert!(
+            matches!(escalated.state, RunState::Escalated { ref step_id, .. } if step_id == "check")
+        );
+        assert_eq!(escalated.steps[0].output["error"], "diag.check timed out");
+
+        // ConsentRequired preserves typed challenge fields on StepTrace and escalates.
+        let consent_runner = SopRunner::new(MockExecutor {
+            fail_tool: None,
+            consent_tool: Some("diag.fix".into()),
+        });
+        let (_, cp) = consent_runner.start(&spec, json!({})).await.unwrap();
+        let (escalated, next_cp) = consent_runner
+            .resume(
+                &spec,
+                cp.unwrap(),
+                HumanDecision::approve("alice@example.com"),
+            )
+            .await
+            .unwrap();
+        assert!(next_cp.is_none());
+        assert!(matches!(
+            escalated.steps[3].outcome,
+            StepOutcome::ConsentRequired {
+                ref action,
+                ref params_digest,
+                ref principal_id,
+                ..
+            } if action == "diag.fix" && params_digest == "deadbeef" && principal_id == "alice@example.com"
+        ));
+    }
+
+    #[tokio::test]
+    async fn handles_multiple_sequential_human_gates_with_checkpoint_chaining() {
+        let multi_gate_md = r#"---
+id: sop-two-gates
+title: "Two Gate Workflow"
+version: "1.0.0"
+owner: "@ops"
+review_cycle_days: 30
+risk_tier: l2_human_consent
+allowed_tools: [stage.run, activate.run]
+---
+
+## Step gate_one: Approve Staging
+- kind: human_gate
+- obligation: MUST
+
+Approve staging.
+
+## Step stage: Stage Change
+- kind: deterministic
+- obligation: MUST
+- tool: stage.run
+
+Stage change.
+
+## Step gate_two: Approve Activation
+- kind: human_gate
+- obligation: MUST
+
+Approve activation.
+
+## Step activate: Activate Change
+- kind: deterministic
+- obligation: MUST
+- tool: activate.run
+
+Activate change.
+"#;
+        let spec = parse_sop(multi_gate_md).unwrap();
+        let runner = SopRunner::new(MockExecutor::ok());
+
+        let (p1, cp1) = runner
+            .start(&spec, json!({ "env": "canary" }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(p1.state, RunState::Suspended { ref step_id, .. } if step_id == "gate_one")
+        );
+        let cp1 = cp1.unwrap();
+        assert_eq!(cp1.suspended_step_id, "gate_one");
+
+        let (p2, cp2) = runner
+            .resume(&spec, cp1, HumanDecision::approve("alice@example.com"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(p2.state, RunState::Suspended { ref step_id, .. } if step_id == "gate_two")
+        );
+        let cp2 = cp2.unwrap();
+        assert_eq!(cp2.suspended_step_id, "gate_two");
+        assert!(cp2.context.get("stage").is_some());
+
+        let (done, cp3) = runner
+            .resume(&spec, cp2, HumanDecision::approve("bob@example.com"))
+            .await
+            .unwrap();
+        assert_eq!(done.state, RunState::Completed);
+        assert!(cp3.is_none());
+        assert_eq!(done.steps.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn may_obligation_soft_fails_and_passes_failure_context_to_downstream_agent() {
+        let md = r#"---
+id: sop-may-step
+title: "May Obligation Test"
+version: "1.0.0"
+owner: "@ops"
+review_cycle_days: 30
+allowed_tools: [diag.optional]
+---
+
+## Step opt: Optional Telemetry
+- kind: deterministic
+- obligation: MAY
+- tool: diag.optional
+
+Fetch optional telemetry.
+
+## Step summarize: Summarize
+- kind: agentic
+- obligation: MUST
+
+Summarize run.
+"#;
+        let spec = parse_sop(md).unwrap();
+        let runner = SopRunner::new(MockExecutor {
+            fail_tool: Some("diag.optional".into()),
+            consent_tool: None,
+        });
+        let (done, cp) = runner.start(&spec, json!({})).await.unwrap();
+        assert_eq!(done.state, RunState::Completed);
+        assert!(cp.is_none());
+        assert!(matches!(
+            done.steps[0].outcome,
+            StepOutcome::SoftFailed { .. }
+        ));
+        assert_eq!(done.steps[0].output["soft_failed"], true);
+        assert_eq!(done.steps[0].output["obligation"], "MAY");
+        assert_eq!(done.steps[1].outcome, StepOutcome::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_sop_mismatch_and_out_of_bounds_index() {
+        let spec = parse_sop(SOP_MD).unwrap();
+        let runner = SopRunner::new(MockExecutor::ok());
+        let (_, cp) = runner.start(&spec, json!({})).await.unwrap();
+        let cp = cp.unwrap();
+
+        let mut wrong_sop = cp.clone();
+        wrong_sop.sop_id = "sop-other".into();
+        assert!(matches!(
+            runner
+                .resume(
+                    &spec,
+                    wrong_sop,
+                    HumanDecision::approve("alice@example.com")
+                )
+                .await
+                .unwrap_err(),
+            RuntimeError::SopMismatch { .. }
+        ));
+
+        let mut oob = cp;
+        oob.next_step_index = 99;
+        assert_eq!(
+            runner
+                .resume(&spec, oob, HumanDecision::approve("alice@example.com"))
+                .await
+                .unwrap_err(),
+            RuntimeError::InvalidCheckpoint(99)
+        );
     }
 }

@@ -1,18 +1,24 @@
 [package]
 name = "waybook-eval"
-description = "Drift detection, tool-schema contract checks, and golden-trace regression evaluator for Waybook SOPs"
+description = "Drift detection, tool-parameter contract checks, Markdown revision proposals, and golden-trace regression evaluator for Waybook SOPs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/waybook-eval"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["sop", "evaluation", "drift", "testing", "agent"]
+categories = ["development-tools"]
 
 [lints]
 workspace = true
 
 [dependencies]
 serde.workspace = true
+thiserror.workspace = true
 waybook-runtime.workspace = true
 waybook-spec.workspace = true
 

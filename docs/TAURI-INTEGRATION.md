@@ -8,7 +8,8 @@ This guide shows how to wire [`cordon-tauri-bridge`](../projects/cordon/cordon-t
 
 - Your action handlers, risk policy, and HITL consent flows compile and run in headless CI without native desktop libraries.
 - Only the thin `#[tauri::command]` shell inside your desktop app crate depends on `tauri`.
-- Ed25519 signing keys (`ConsentAuthority`) and original `(ExecutionContext, action, params)` payloads never cross into the WebView, so a compromised frontend cannot forge consent tickets or silently swap parameters on approval.
+- Ed25519 signing keys (`ConsentSigner` / `ConsentAuthority`) and authoritative `(action, params)` payloads never cross into the WebView, so a compromised frontend cannot forge consent tickets or silently swap parameters on approval.
+- Approval always re-validates the caller's **current** `ExecutionContext` scopes against `ActionRegistry` (preventing TOCTOU scope bypass if privileges are revoked while a dialog is open).
 
 ## Trust Boundary
 
@@ -18,11 +19,11 @@ React / TypeScript WebView (untrusted UI boundary)
   │  listen("cordon://consent-requested", ...)
   │  invoke("cordon_resolve_consent", { decision: { requestId, approved } })
   ▼
-Thin #[tauri::command] handlers (reads authenticated principal from Rust SessionState)
+Thin #[tauri::command] handlers (reads current ExecutionContext from Rust SessionState)
   ▼
-TauriCordonBridge (stores pending ctx + action + params in Rust; mints single-use Ed25519 ticket)
+TauriCordonBridge (bounded pending store in Rust; re-validates current ctx; mints single-use Ed25519 ticket)
   ▼
-cordon-core (ActionRegistry -> RiskTier L0..L3 -> ConsentAuthority -> SHA-256 AuditLog)
+cordon-core (ActionRegistry -> Schema -> RiskTier L0..L3 -> ConsentVerifier -> SHA-256 AuditSink)
 ```
 
 ## 1. Add Dependencies to Your Tauri App (`src-tauri/Cargo.toml`)
@@ -34,11 +35,12 @@ cordon-tauri-bridge = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+uuid = { version = "1", features = ["serde", "v4"] }
 ```
 
 ## 2. Wire `TauriCordonBridge` into `tauri::State` (`src-tauri/src/lib.rs`)
 
-Always derive the active `ExecutionContext` and `approver_id` from Rust-owned session state — never trust a `principalId` supplied by the WebView.
+Always derive the active `ExecutionContext` from Rust-owned session state — never trust a `principalId` or scope set supplied by the WebView. If emitting the consent event fails, immediately roll back the server-side pending entry with `bridge.cancel_consent(...)` so orphaned prompts do not accumulate.
 
 ```rust
 use std::collections::BTreeSet;
@@ -49,11 +51,12 @@ use cordon_core::{
     ExecutionContext, Principal,
 };
 use cordon_tauri_bridge::{
-    BridgeError, ConsentDecisionRequest, InvokeOutcome, TauriCordonBridge,
+    BridgeError, ConsentDecisionRequest, InvokeOutcome, PendingConsent, TauriCordonBridge,
     CONSENT_REQUESTED_EVENT,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
 
 /// Authenticated desktop session managed exclusively in Rust.
 struct SessionState(RwLock<ExecutionContext>);
@@ -68,8 +71,31 @@ impl SessionState {
 }
 
 #[tauri::command]
-fn cordon_list_actions(bridge: State<'_, TauriCordonBridge>) -> Vec<ActionDescriptor> {
-    bridge.list_actions()
+fn cordon_list_actions(
+    bridge: State<'_, TauriCordonBridge>,
+    session: State<'_, SessionState>,
+) -> Result<Vec<ActionDescriptor>, BridgeError> {
+    let ctx = session.current_context()?;
+    Ok(bridge.list_actions_for(&ctx))
+}
+
+#[tauri::command]
+fn cordon_pending_consents(
+    bridge: State<'_, TauriCordonBridge>,
+    session: State<'_, SessionState>,
+) -> Result<Vec<PendingConsent>, BridgeError> {
+    let ctx = session.current_context()?;
+    bridge.pending_consents_for(&ctx.principal.id)
+}
+
+#[tauri::command]
+fn cordon_cancel_consent(
+    bridge: State<'_, TauriCordonBridge>,
+    session: State<'_, SessionState>,
+    request_id: Uuid,
+) -> Result<bool, BridgeError> {
+    let ctx = session.current_context()?;
+    bridge.cancel_consent(&ctx.principal.id, request_id)
 }
 
 #[tauri::command]
@@ -84,6 +110,8 @@ async fn cordon_invoke(
     let outcome = bridge.invoke(&ctx, action, params).await?;
     if let InvokeOutcome::ConsentRequired { ref prompt } = outcome {
         if let Err(err) = app.emit(CONSENT_REQUESTED_EVENT, prompt) {
+            // Roll back the pending prompt so failed UI delivery cannot exhaust capacity.
+            let _ = bridge.cancel_consent(&ctx.principal.id, prompt.request_id);
             return Err(BridgeError::Internal(format!(
                 "failed to emit consent event: {err}"
             )));
@@ -98,8 +126,9 @@ async fn cordon_resolve_consent(
     session: State<'_, SessionState>,
     decision: ConsentDecisionRequest,
 ) -> Result<Option<ActionResponse>, BridgeError> {
-    let ctx = session.current_context()?;
-    bridge.resolve_consent(decision, &ctx.principal.id).await
+    // Pass the *current* ExecutionContext so revoked scopes fail closed (no TOCTOU bypass).
+    let current_ctx = session.current_context()?;
+    bridge.resolve_consent(&current_ctx, decision).await
 }
 
 #[tauri::command]
@@ -115,10 +144,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut registry = ActionRegistry::new(Arc::clone(&consent), audit);
 
     // Register your L0/L1/L2/L3 ActionHandler implementations here:
-    // registry.register(Arc::new(NetInspectHandler));
-    // registry.register(Arc::new(NetRepairHandler));
+    // registry.register(Arc::new(NetInspectHandler))?;
+    // registry.register(Arc::new(NetRepairHandler))?;
 
-    let bridge = TauriCordonBridge::new(Arc::new(registry), consent);
+    // Verifies at startup that `consent`'s public key is pinned in `registry.verifier()`.
+    let bridge = TauriCordonBridge::try_new(Arc::new(registry), consent)?;
     let session = SessionState(RwLock::new(ExecutionContext {
         principal: Principal {
             id: "alice@example.com".into(),
@@ -133,6 +163,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(session)
         .invoke_handler(tauri::generate_handler![
             cordon_list_actions,
+            cordon_pending_consents,
+            cordon_cancel_consent,
             cordon_invoke,
             cordon_resolve_consent,
             cordon_audit_log,
@@ -142,6 +174,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+> **Session switching / logout**: When the authenticated principal signs out or switches accounts, call `bridge.clear_principal_consents(&old_principal_id)` so stale prompts cannot linger across sessions.
 
 ## 3. TypeScript IPC Types (`src/cordon.ts`)
 
@@ -174,6 +208,7 @@ export interface PendingConsent {
   paramsPreview: unknown;
   paramsDigest: string;
   principalId: string;
+  agentId?: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -205,8 +240,10 @@ export interface AuditEntry {
   seq: number;
   timestamp: string;
   actor: string;
+  principal_id: string;
+  agent_id?: string | null;
   action: string;
-  risk_tier: RiskTier;
+  risk_tier: RiskTier | null;
   params_digest: string;
   consent_nonce: string | null;
   outcome:
@@ -220,6 +257,14 @@ export interface AuditEntry {
 
 export function listActions(): Promise<ActionDescriptor[]> {
   return invoke<ActionDescriptor[]>("cordon_list_actions");
+}
+
+export function listPendingConsents(): Promise<PendingConsent[]> {
+  return invoke<PendingConsent[]>("cordon_pending_consents");
+}
+
+export function cancelConsent(requestId: string): Promise<boolean> {
+  return invoke<boolean>("cordon_cancel_consent", { requestId });
 }
 
 export function invokeAction(
@@ -248,32 +293,64 @@ export function onConsentRequested(
 }
 ```
 
-## 4. React Consent Dialog & Action Trigger (`src/ConsentDialog.tsx`)
+## 4. React Consent Dialog Queue & Action Trigger (`src/ConsentDialog.tsx`)
+
+Notice two critical frontend hardening details below:
+
+1. **Leak-free async unmount cleanup**: `listen(...)` returns a `Promise<UnlistenFn>`. Tracking a `cancelled` flag guarantees the listener is immediately torn down if the component unmounts before the promise resolves.
+2. **Deduplicated FIFO prompt queue**: Multiple concurrent `L2HumanConsent` actions (for example, from an AI agent and a user click) queue cleanly by `requestId` instead of silently overwriting an earlier pending prompt.
 
 ```tsx
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   invokeAction,
+  listPendingConsents,
   onConsentRequested,
   resolveConsent,
   type PendingConsent,
 } from "./cordon";
 
 export function NetworkRepairPanel() {
-  const [pending, setPending] = useState<PendingConsent | null>(null);
+  const [queue, setQueue] = useState<PendingConsent[]>([]);
   const [status, setStatus] = useState<string>("Idle");
 
+  const enqueuePrompt = useCallback((prompt: PendingConsent) => {
+    setQueue((prev) =>
+      prev.some((item) => item.requestId === prompt.requestId)
+        ? prev
+        : [...prev, prompt],
+    );
+  }, []);
+
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void onConsentRequested((prompt) => {
-      setPending(prompt);
-    }).then((fn) => {
-      unlisten = fn;
+
+    void listPendingConsents().then((existing) => {
+      if (!cancelled && existing.length > 0) {
+        setQueue(existing);
+      }
     });
+
+    void onConsentRequested((prompt) => {
+      if (!cancelled) {
+        enqueuePrompt(prompt);
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
     return () => {
+      cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [enqueuePrompt]);
+
+  const activePrompt = queue[0] ?? null;
 
   async function handleRepairClick() {
     setStatus("Invoking net.repair...");
@@ -285,23 +362,24 @@ export function NetworkRepairPanel() {
     if (outcome.status === "completed") {
       setStatus(`Completed (audit #${outcome.auditSeq})`);
     } else {
-      setPending(outcome.prompt);
+      enqueuePrompt(outcome.prompt);
       setStatus("Awaiting explicit user approval");
     }
   }
 
   async function handleDecision(approved: boolean) {
-    if (!pending) return;
-    const response = await resolveConsent({
-      requestId: pending.requestId,
-      approved,
-    });
-    setPending(null);
-    setStatus(
-      response
-        ? `Approved and executed (audit #${response.audit_seq})`
-        : "Rejected by user",
-    );
+    if (!activePrompt) return;
+    const requestId = activePrompt.requestId;
+    try {
+      const response = await resolveConsent({ requestId, approved });
+      setStatus(
+        response
+          ? `Approved and executed (audit #${response.audit_seq})`
+          : "Rejected by user",
+      );
+    } finally {
+      setQueue((prev) => prev.filter((item) => item.requestId !== requestId));
+    }
   }
 
   return (
@@ -311,13 +389,16 @@ export function NetworkRepairPanel() {
       </button>
       <p>{status}</p>
 
-      {pending && (
+      {activePrompt && (
         <div role="dialog" aria-modal="true">
-          <h3>Approve Sensitive Action: {pending.action}</h3>
-          <p>{pending.summary}</p>
-          <p>Principal: {pending.principalId}</p>
-          <p>SHA-256 Digest: {pending.paramsDigest}</p>
-          <pre>{JSON.stringify(pending.paramsPreview, null, 2)}</pre>
+          <h3>
+            Approve Sensitive Action: {activePrompt.action} ({queue.length} pending)
+          </h3>
+          <p>{activePrompt.summary}</p>
+          <p>Principal: {activePrompt.principalId}</p>
+          {activePrompt.agentId && <p>Delegated Agent: {activePrompt.agentId}</p>}
+          <p>SHA-256 Digest: {activePrompt.paramsDigest}</p>
+          <pre>{JSON.stringify(activePrompt.paramsPreview, null, 2)}</pre>
           <button type="button" onClick={() => void handleDecision(false)}>
             Reject
           </button>
@@ -333,7 +414,8 @@ export function NetworkRepairPanel() {
 
 ## Security Checklist for Tauri 2 Deployments
 
-- **Server-side identity**: Always read `ExecutionContext` and `approver_id` from Rust session state, never from WebView command arguments.
-- **No key exposure**: Never serialize or return `ConsentAuthority` keys or raw `ConsentTicket` signatures to the WebView unless a separate external client (such as an MCP peer) explicitly requires a ticket.
-- **Single-use & bounded TTL**: Pending prompts expire automatically (`TauriCordonBridge::with_ttl`) and are consumed on first valid resolution.
-- **Tamper-evident audit**: Periodically call `bridge.verify_audit_chain()` or export `cordon_audit_log` to verify end-to-end SHA-256 hash chain integrity.
+- **Server-side identity & TOCTOU safety**: Always read the **current** `ExecutionContext` from Rust session state and pass `&current_ctx` to `bridge.resolve_consent(&current_ctx, decision)` so revoked scopes fail closed at approval time.
+- **Startup key verification**: Always construct via `TauriCordonBridge::try_new` / `try_with_ttl` / `try_with_signer` so signing-key mismatches fail immediately on boot.
+- **No key exposure**: Never serialize or return `ConsentSigner` / `ConsentAuthority` keys or raw `ConsentTicket` signatures to the WebView unless an external protocol peer explicitly requires a ticket.
+- **Bounded capacity & emit rollback**: Configure pending limits (`with_pending_limits`), cancel prompts if `app.emit(...)` fails, and clear prompts on logout (`clear_principal_consents`).
+- **Tamper-evident audit**: Periodically call `bridge.verify_audit_chain()` or export `bridge.export_audit_jsonl()` (verified with `cordon_core::verify_audit_jsonl`) to validate end-to-end SHA-256 hash chain integrity.

@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/waybook-store"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["sop", "checkpoint", "jsonl", "storage", "workflow"]
+categories = ["database-implementations", "development-tools"]
 
 [lints]
 workspace = true
