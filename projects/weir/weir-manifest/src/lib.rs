@@ -1,15 +1,72 @@
 //! Weir Manifest: clean-room external deployment profile loader and
-//! Ed25519-signed release manifest verifier with anti-downgrade SemVer checks
-//! and SHA-256 artifact verification.
+//! Ed25519-signed release manifest verifier with strict signature checking,
+//! channel pinning, key revocation, anti-downgrade SemVer enforcement, and
+//! streaming SHA-256 artifact verification.
+//!
+//! # Signing Format (`weir-release-manifest-v2`)
+//!
+//! Every [`SignedReleaseManifest`] is signed over:
+//! ```text
+//! b"weir-release-manifest-v2\n" || be32(key_id.len()) || key_id || canonical_json(manifest)
+//! ```
+//! Binding `key_id` into the signed bytes prevents cross-key-ID metadata tampering
+//! even if the same underlying Ed25519 key is ever associated with multiple key IDs.
+//! Signatures are verified strictly via `ed25519_dalek::VerifyingKey::verify_strict`,
+//! and weak/small-order Ed25519 verifying keys are rejected at trust-store load time.
+//!
+//! # Example
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//! use std::io::Cursor;
+//! use chrono::{Duration, Utc};
+//! use weir_manifest::{
+//!     sha256_hex, verify_artifact_reader, ArtifactEntry, ManifestSigner, ManifestVerifier,
+//!     ReleaseManifest, SemVer,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let signer = ManifestSigner::generate("rel-key-2026")?;
+//! let mut pinned = BTreeMap::new();
+//! pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+//! let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned)?;
+//!
+//! let now = Utc::now();
+//! let payload = b"weir-release-binary-bytes";
+//! let manifest = ReleaseManifest {
+//!     channel: "stable".into(),
+//!     version: "1.2.0".into(),
+//!     published_at: now - Duration::minutes(1),
+//!     expires_at: now + Duration::days(7),
+//!     min_compatible_version: Some("1.0.0".into()),
+//!     artifacts: vec![ArtifactEntry {
+//!         target_os: "linux".into(),
+//!         target_arch: "x86_64".into(),
+//!         filename: "weir-1.2.0-linux-x86_64.tar.gz".into(),
+//!         sha256_hex: sha256_hex(payload),
+//!         size_bytes: u64::try_from(payload.len())?,
+//!     }],
+//! };
+//! let signed = signer.sign(manifest)?;
+//!
+//! let next = verifier.verify_upgrade_for_channel(&signed, "stable", SemVer::new(1, 1, 0), now)?;
+//! assert_eq!(next, SemVer::new(1, 2, 0));
+//!
+//! let entry = signed.manifest.artifact_for("linux", "x86_64").ok_or("missing artifact")?;
+//! verify_artifact_reader(entry, Cursor::new(payload))?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{ErrorKind, Read};
 use std::str::FromStr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use chrono::{DateTime, Duration, Utc};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,53 +75,139 @@ use thiserror::Error;
 use weir_policy::{PolicyError, SplitPolicy};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Domain separation prefix bound into every signed release manifest payload.
-const MANIFEST_DOMAIN_PREFIX: &[u8] = b"weir-release-manifest-v1\n";
+/// Domain separation prefix bound into every signed release manifest payload (v2 binds `key_id`).
+const MANIFEST_DOMAIN_PREFIX: &[u8] = b"weir-release-manifest-v2\n";
+
+/// Maximum permitted length (in bytes) of [`DeploymentProfile::profile_id`].
+pub const MAX_PROFILE_ID_LEN: usize = 64;
+
+/// Maximum permitted length (in bytes) of [`DeploymentProfile::gateway_host`].
+pub const MAX_GATEWAY_HOST_LEN: usize = 253;
+
+/// Maximum permitted length (in bytes) of [`ArtifactEntry::filename`].
+pub const MAX_FILENAME_LEN: usize = 255;
+
+/// Maximum permitted length (in bytes) of a signing `key_id`.
+pub const MAX_KEY_ID_LEN: usize = 128;
+
+/// Maximum permitted length (in bytes) of [`ReleaseManifest::channel`].
+pub const MAX_CHANNEL_LEN: usize = 64;
+
+/// Maximum permitted length (in bytes) of [`ArtifactEntry::target_os`] and `target_arch`.
+pub const MAX_TARGET_LABEL_LEN: usize = 64;
+
+/// Default maximum allowed future clock skew (5 minutes) for `published_at > now`.
+pub const DEFAULT_MAX_FUTURE_SKEW_SECS: u32 = 300;
+
+/// Fixed chunk size (8 KiB) used by [`verify_artifact_reader`] to stream artifact digests.
+const STREAM_CHUNK_BYTES: usize = 8192;
 
 /// Errors produced by profile parsing, manifest signing, or update verification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ManifestError {
+    /// JSON serialization or deserialization failed.
     #[error("JSON parsing error: {0}")]
     Json(String),
+    /// Embedded split-tunnel policy failed validation.
     #[error("split-tunnel policy validation failed: {0}")]
     Policy(#[from] PolicyError),
+    /// One or more deployment profile or key-management fields are invalid.
     #[error("invalid profile field: {0}")]
     InvalidProfile(String),
+    /// Version string is not a strict `MAJOR.MINOR.PATCH` semantic version.
     #[error("invalid semantic version '{0}' (expected MAJOR.MINOR.PATCH)")]
     InvalidSemVer(String),
+    /// Ed25519 verifying key entry is malformed, weak, or has an invalid `key_id`.
     #[error("invalid verifying key '{key_id}': {reason}")]
-    InvalidVerifyingKey { key_id: String, reason: String },
+    InvalidVerifyingKey {
+        /// Key identifier associated with the invalid key.
+        key_id: String,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
+    /// Release manifest metadata or artifact entry failed structural validation.
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
+    /// Manifest `key_id` is not present in the verifier's pinned trust store.
     #[error("manifest key_id '{0}' is not in the pinned trust store")]
     UnknownKeyId(String),
+    /// Manifest `key_id` has been explicitly revoked by the verifier.
+    #[error("manifest key_id '{0}' has been revoked")]
+    RevokedKeyId(String),
+    /// Strict Ed25519 signature verification failed.
     #[error("manifest signature verification failed: {0}")]
     InvalidSignature(String),
+    /// Release manifest is past its `expires_at` timestamp.
     #[error("release manifest expired at {expired_at}")]
-    ManifestExpired { expired_at: String },
-    #[error("downgrade rejected: candidate {candidate} is older than current {current}")]
-    DowngradeRejected { current: SemVer, candidate: SemVer },
-    #[error("current version {current} is below minimum compatible version {required}")]
-    BelowMinimumCompatibleVersion { current: SemVer, required: SemVer },
-    #[error("artifact size mismatch for '{filename}': expected {expected} bytes, got {actual}")]
-    ArtifactSizeMismatch {
-        filename: String,
-        expected: u64,
-        actual: u64,
+    ManifestExpired {
+        /// RFC 3339 expiry timestamp from the manifest.
+        expired_at: String,
     },
-    #[error("artifact SHA-256 mismatch for '{filename}': expected {expected}, got {actual}")]
-    ArtifactDigestMismatch {
-        filename: String,
+    /// Release manifest `published_at` exceeds `now` beyond the permitted clock-skew window.
+    #[error("release manifest published_at {published_at} is in the future relative to {now}")]
+    ManifestNotYetValid {
+        /// RFC 3339 publication timestamp from the manifest.
+        published_at: String,
+        /// RFC 3339 verification clock timestamp.
+        now: String,
+    },
+    /// Manifest release channel did not match the caller's pinned expected channel.
+    #[error("channel mismatch: expected '{expected}', got '{actual}'")]
+    ChannelMismatch {
+        /// Expected pinned release channel (e.g., `"stable"`).
         expected: String,
+        /// Actual channel declared in the signed manifest (e.g., `"nightly"`).
         actual: String,
     },
+    /// Candidate release version is older than the currently installed version.
+    #[error("downgrade rejected: candidate {candidate} is older than current {current}")]
+    DowngradeRejected {
+        /// Currently installed version.
+        current: SemVer,
+        /// Candidate manifest version.
+        candidate: SemVer,
+    },
+    /// Currently installed version is below the manifest's `min_compatible_version`.
+    #[error("current version {current} is below minimum compatible version {required}")]
+    BelowMinimumCompatibleVersion {
+        /// Currently installed version.
+        current: SemVer,
+        /// Minimum compatible version required by the manifest.
+        required: SemVer,
+    },
+    /// Downloaded artifact length did not match the manifest's `size_bytes`.
+    #[error("artifact size mismatch for '{filename}': expected {expected} bytes, got {actual}")]
+    ArtifactSizeMismatch {
+        /// Artifact filename from the manifest.
+        filename: String,
+        /// Expected byte length from the manifest.
+        expected: u64,
+        /// Observed byte length.
+        actual: u64,
+    },
+    /// Downloaded artifact SHA-256 digest did not match the manifest's `sha256_hex`.
+    #[error("artifact SHA-256 mismatch for '{filename}': expected {expected}, got {actual}")]
+    ArtifactDigestMismatch {
+        /// Artifact filename from the manifest.
+        filename: String,
+        /// Expected lowercase SHA-256 hex digest.
+        expected: String,
+        /// Actual computed lowercase SHA-256 hex digest.
+        actual: String,
+    },
+    /// I/O error encountered while streaming an artifact reader.
+    #[error("artifact I/O error: {0}")]
+    Io(String),
 }
 
 /// Strict three-part semantic version (`MAJOR.MINOR.PATCH`) for monotonic upgrades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SemVer {
+    /// Major version number.
     pub major: u64,
+    /// Minor version number.
     pub minor: u64,
+    /// Patch version number.
     pub patch: u64,
 }
 
@@ -78,7 +221,7 @@ impl SemVer {
         }
     }
 
-    /// Parses a strict `MAJOR.MINOR.PATCH` version string.
+    /// Parses a strict `MAJOR.MINOR.PATCH` version string (rejecting leading zeros or prefixes).
     pub fn parse(raw: &str) -> Result<Self, ManifestError> {
         let mut parts = raw.split('.');
         let (Some(a), Some(b), Some(c), None) =
@@ -125,9 +268,13 @@ impl FromStr for SemVer {
 /// Externalized deployment profile separating org infrastructure from binaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentProfile {
+    /// Safe profile identifier (alphanumeric-leading, no traversal or reserved device names).
     pub profile_id: String,
+    /// Gateway hostname (`<= 253` bytes, no whitespace or control characters).
     pub gateway_host: String,
+    /// Non-zero gateway transport port.
     pub gateway_port: u16,
+    /// Split-tunnel routing policy enforced for this deployment.
     pub split_policy: SplitPolicy,
     /// Map of `key_id -> 64-char hex Ed25519 verifying key` trusted for release updates.
     pub pinned_update_keys: BTreeMap<String, String>,
@@ -142,18 +289,11 @@ impl DeploymentProfile {
         Ok(profile)
     }
 
-    /// Validates gateway metadata, split-tunnel policy invariants, and pinned keys.
+    /// Validates profile identifier, gateway metadata, split-tunnel policy invariants, and
+    /// pinned Ed25519 verifying keys.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.profile_id.trim().is_empty() {
-            return Err(ManifestError::InvalidProfile(
-                "profile_id must not be empty".into(),
-            ));
-        }
-        if self.gateway_host.trim().is_empty() {
-            return Err(ManifestError::InvalidProfile(
-                "gateway_host must not be empty".into(),
-            ));
-        }
+        validate_profile_id(&self.profile_id)?;
+        validate_gateway_host(&self.gateway_host)?;
         if self.gateway_port == 0 {
             return Err(ManifestError::InvalidProfile(
                 "gateway_port must be non-zero".into(),
@@ -181,31 +321,24 @@ impl DeploymentProfile {
 /// Downloadable binary artifact entry covered by a signed [`ReleaseManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactEntry {
+    /// Target operating system label (e.g., `"linux"`, `"macos"`, `"windows"`).
     pub target_os: String,
+    /// Target CPU architecture label (e.g., `"x86_64"`, `"aarch64"`).
     pub target_arch: String,
+    /// Safe single-component artifact filename (no separators, traversal, colons, or reserved names).
     pub filename: String,
+    /// Expected 64-character lowercase hexadecimal SHA-256 digest.
     pub sha256_hex: String,
+    /// Expected exact byte size of the artifact (`> 0`).
     pub size_bytes: u64,
 }
 
 impl ArtifactEntry {
     /// Validates filename safety, target labels, size, and SHA-256 hex formatting.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.target_os.trim().is_empty() || self.target_arch.trim().is_empty() {
-            return Err(ManifestError::InvalidManifest(
-                "artifact target_os and target_arch must not be empty".into(),
-            ));
-        }
-        let safe_name = !self.filename.is_empty()
-            && !self.filename.contains("..")
-            && !self.filename.contains('/')
-            && !self.filename.contains('\\');
-        if !safe_name {
-            let name = &self.filename;
-            return Err(ManifestError::InvalidManifest(format!(
-                "unsafe artifact filename '{name}'"
-            )));
-        }
+        validate_target_label("target_os", &self.target_os)?;
+        validate_target_label("target_arch", &self.target_arch)?;
+        validate_artifact_filename(&self.filename)?;
         if self.size_bytes == 0 {
             return Err(ManifestError::InvalidManifest(
                 "artifact size_bytes must be greater than zero".into(),
@@ -228,22 +361,24 @@ impl ArtifactEntry {
 /// Unsigned release manifest payload before Ed25519 signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
+    /// Release channel name (e.g., `"stable"`, `"beta"`, `"nightly"`).
     pub channel: String,
+    /// Strict semantic version string (`MAJOR.MINOR.PATCH`).
     pub version: String,
+    /// UTC timestamp when this release manifest was published.
     pub published_at: DateTime<Utc>,
+    /// UTC timestamp after which this release manifest must no longer be accepted.
     pub expires_at: DateTime<Utc>,
+    /// Optional minimum installed version compatible with this upgrade.
     pub min_compatible_version: Option<String>,
+    /// Non-empty list of per-target downloadable artifacts.
     pub artifacts: Vec<ArtifactEntry>,
 }
 
 impl ReleaseManifest {
-    /// Validates semantic versions, timestamps, and artifact entries.
+    /// Validates channel label, semantic versions, timestamps, and artifact entries.
     pub fn validate(&self) -> Result<SemVer, ManifestError> {
-        if self.channel.trim().is_empty() {
-            return Err(ManifestError::InvalidManifest(
-                "channel must not be empty".into(),
-            ));
-        }
+        validate_channel(&self.channel)?;
         let ver = SemVer::parse(&self.version)?;
         if let Some(min_raw) = &self.min_compatible_version {
             let min_ver = SemVer::parse(min_raw)?;
@@ -284,25 +419,46 @@ impl ReleaseManifest {
             .iter()
             .find(|a| a.target_os == target_os && a.target_arch == target_arch)
     }
-
-    fn canonical_signing_bytes(&self) -> Result<Vec<u8>, ManifestError> {
-        let map_json_err = |err: serde_json::Error| ManifestError::Json(err.to_string());
-        let value = serde_json::to_value(self).map_err(map_json_err)?;
-        let canonical = canonicalize_json(&value);
-        let json_bytes = serde_json::to_vec(&canonical).map_err(map_json_err)?;
-        let mut payload = Vec::with_capacity(MANIFEST_DOMAIN_PREFIX.len() + json_bytes.len());
-        payload.extend_from_slice(MANIFEST_DOMAIN_PREFIX);
-        payload.extend_from_slice(&json_bytes);
-        Ok(payload)
-    }
 }
 
 /// Signed envelope pairing a [`ReleaseManifest`] with its key identifier and Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedReleaseManifest {
+    /// Release manifest payload covered by `signature_b64`.
     pub manifest: ReleaseManifest,
+    /// Signing key identifier bound cryptographically into the v2 signing payload.
     pub key_id: String,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
     pub signature_b64: String,
+}
+
+impl SignedReleaseManifest {
+    /// Computes the canonical `weir-release-manifest-v2` byte sequence bound to `self.key_id`
+    /// and `self.manifest`.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        canonical_signing_bytes(&self.key_id, &self.manifest)
+    }
+}
+
+fn canonical_signing_bytes(
+    key_id: &str,
+    manifest: &ReleaseManifest,
+) -> Result<Vec<u8>, ManifestError> {
+    validate_key_id(key_id)?;
+    let key_id_len = u32::try_from(key_id.len())
+        .map_err(|_| ManifestError::InvalidManifest("key_id exceeds u32 byte length".into()))?;
+    let map_json_err = |err: serde_json::Error| ManifestError::Json(err.to_string());
+    let value = serde_json::to_value(manifest).map_err(map_json_err)?;
+    let canonical = canonicalize_json(&value);
+    let json_bytes = serde_json::to_vec(&canonical).map_err(map_json_err)?;
+
+    let mut payload =
+        Vec::with_capacity(MANIFEST_DOMAIN_PREFIX.len() + 4 + key_id.len() + json_bytes.len());
+    payload.extend_from_slice(MANIFEST_DOMAIN_PREFIX);
+    payload.extend_from_slice(&key_id_len.to_be_bytes());
+    payload.extend_from_slice(key_id.as_bytes());
+    payload.extend_from_slice(&json_bytes);
+    Ok(payload)
 }
 
 /// Ephemeral or offline Ed25519 release manifest signer whose secret seed is zeroized on drop.
@@ -338,11 +494,7 @@ impl ManifestSigner {
     /// Constructs a signer from a 32-byte Ed25519 seed.
     pub fn from_seed(key_id: impl Into<String>, seed: [u8; 32]) -> Result<Self, ManifestError> {
         let key_id = key_id.into();
-        if key_id.trim().is_empty() {
-            return Err(ManifestError::InvalidProfile(
-                "signer key_id must not be empty".into(),
-            ));
-        }
+        validate_key_id(&key_id)?;
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         Ok(Self {
@@ -362,10 +514,10 @@ impl ManifestSigner {
         hex::encode(self.verifying_key.as_bytes())
     }
 
-    /// Validates and signs `manifest` using domain-separated canonical JSON bytes.
+    /// Validates and signs `manifest` using v2 domain-separated canonical bytes binding `key_id`.
     pub fn sign(&self, manifest: ReleaseManifest) -> Result<SignedReleaseManifest, ManifestError> {
         let _ = manifest.validate()?;
-        let payload = manifest.canonical_signing_bytes()?;
+        let payload = canonical_signing_bytes(&self.key_id, &manifest)?;
         let signing_key = SigningKey::from_bytes(&self.seed);
         let signature = signing_key.sign(&payload);
         Ok(SignedReleaseManifest {
@@ -376,17 +528,21 @@ impl ManifestSigner {
     }
 }
 
-/// Pinned Ed25519 trust store that verifies signed manifests and blocks downgrades.
+/// Pinned Ed25519 trust store that strictly verifies signed manifests, supports key
+/// rotation/revocation, enforces channel pinning, and blocks SemVer downgrades.
 #[derive(Clone)]
 pub struct ManifestVerifier {
     pinned_keys: BTreeMap<String, VerifyingKey>,
+    revoked_keys: BTreeSet<String>,
 }
 
 impl fmt::Debug for ManifestVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key_ids: Vec<&String> = self.pinned_keys.keys().collect();
+        let revoked: Vec<&String> = self.revoked_keys.iter().collect();
         f.debug_struct("ManifestVerifier")
             .field("pinned_key_ids", &key_ids)
+            .field("revoked_key_ids", &revoked)
             .finish()
     }
 }
@@ -404,23 +560,136 @@ impl ManifestVerifier {
             let vk = parse_verifying_key(key_id, key_hex)?;
             pinned_keys.insert(key_id.clone(), vk);
         }
-        Ok(Self { pinned_keys })
+        Ok(Self {
+            pinned_keys,
+            revoked_keys: BTreeSet::new(),
+        })
     }
 
-    /// Verifies cryptographic signature, expiry, compatibility floor, and monotonic upgrade order.
+    /// Adds or rotates a trusted Ed25519 verifying key into the pinned trust store.
+    ///
+    /// Refuses to re-trust a `key_id` that was previously revoked via [`Self::revoke_key`].
+    pub fn add_pinned_key(
+        &mut self,
+        key_id: impl Into<String>,
+        key_hex: &str,
+    ) -> Result<(), ManifestError> {
+        let key_id = key_id.into();
+        let vk = parse_verifying_key(&key_id, key_hex)?;
+        if self.revoked_keys.contains(&key_id) {
+            return Err(ManifestError::RevokedKeyId(key_id));
+        }
+        self.pinned_keys.insert(key_id, vk);
+        Ok(())
+    }
+
+    /// Revokes `key_id`, removing it from active pinned keys and permanently rejecting
+    /// subsequent manifests referencing it with [`ManifestError::RevokedKeyId`].
+    ///
+    /// Returns `true` if `key_id` was newly added to the revocation set.
+    pub fn revoke_key(&mut self, key_id: impl Into<String>) -> bool {
+        let key_id = key_id.into();
+        self.pinned_keys.remove(&key_id);
+        self.revoked_keys.insert(key_id)
+    }
+
+    /// Returns `true` if `key_id` has been revoked.
+    pub fn is_revoked(&self, key_id: &str) -> bool {
+        self.revoked_keys.contains(key_id)
+    }
+
+    /// Returns `true` if `key_id` is currently pinned and not revoked.
+    pub fn is_pinned(&self, key_id: &str) -> bool {
+        self.pinned_keys.contains_key(key_id) && !self.revoked_keys.contains(key_id)
+    }
+
+    /// Verifies cryptographic signature (strict Ed25519), key trust/revocation,
+    /// publication/expiry timestamps (default [`DEFAULT_MAX_FUTURE_SKEW_SECS`] = 300s),
+    /// compatibility floor, and monotonic upgrade order without pinning a channel.
+    ///
+    /// Production updaters SHOULD prefer [`Self::verify_upgrade_for_channel`] to prevent
+    /// cross-channel substitution (e.g., substituting a signed `nightly` manifest into a
+    /// `stable` client).
     pub fn verify_upgrade(
         &self,
         signed: &SignedReleaseManifest,
         current_version: SemVer,
         now: DateTime<Utc>,
     ) -> Result<SemVer, ManifestError> {
-        let candidate = signed.manifest.validate()?;
-        if now > signed.manifest.expires_at {
-            return Err(ManifestError::ManifestExpired {
-                expired_at: signed.manifest.expires_at.to_rfc3339(),
-            });
-        }
+        self.verify_upgrade_inner(
+            signed,
+            None,
+            current_version,
+            now,
+            DEFAULT_MAX_FUTURE_SKEW_SECS,
+        )
+    }
 
+    /// Same as [`Self::verify_upgrade`], allowing a custom maximum future clock skew in seconds.
+    pub fn verify_upgrade_with_skew(
+        &self,
+        signed: &SignedReleaseManifest,
+        current_version: SemVer,
+        now: DateTime<Utc>,
+        max_future_skew_secs: u32,
+    ) -> Result<SemVer, ManifestError> {
+        self.verify_upgrade_inner(signed, None, current_version, now, max_future_skew_secs)
+    }
+
+    /// Channel-pinned upgrade verification using default future clock skew
+    /// ([`DEFAULT_MAX_FUTURE_SKEW_SECS`] = 300s).
+    ///
+    /// Rejects manifests whose authenticated `channel` does not exactly match
+    /// `expected_channel` with [`ManifestError::ChannelMismatch`].
+    pub fn verify_upgrade_for_channel(
+        &self,
+        signed: &SignedReleaseManifest,
+        expected_channel: &str,
+        current_version: SemVer,
+        now: DateTime<Utc>,
+    ) -> Result<SemVer, ManifestError> {
+        self.verify_upgrade_for_channel_with_skew(
+            signed,
+            expected_channel,
+            current_version,
+            now,
+            DEFAULT_MAX_FUTURE_SKEW_SECS,
+        )
+    }
+
+    /// Channel-pinned upgrade verification with an explicit future clock-skew allowance.
+    pub fn verify_upgrade_for_channel_with_skew(
+        &self,
+        signed: &SignedReleaseManifest,
+        expected_channel: &str,
+        current_version: SemVer,
+        now: DateTime<Utc>,
+        max_future_skew_secs: u32,
+    ) -> Result<SemVer, ManifestError> {
+        validate_channel(expected_channel)?;
+        self.verify_upgrade_inner(
+            signed,
+            Some(expected_channel),
+            current_version,
+            now,
+            max_future_skew_secs,
+        )
+    }
+
+    fn verify_upgrade_inner(
+        &self,
+        signed: &SignedReleaseManifest,
+        expected_channel: Option<&str>,
+        current_version: SemVer,
+        now: DateTime<Utc>,
+        max_future_skew_secs: u32,
+    ) -> Result<SemVer, ManifestError> {
+        validate_key_id(&signed.key_id)?;
+        let candidate = signed.manifest.validate()?;
+
+        if self.revoked_keys.contains(&signed.key_id) {
+            return Err(ManifestError::RevokedKeyId(signed.key_id.clone()));
+        }
         let Some(verifying_key) = self.pinned_keys.get(&signed.key_id) else {
             return Err(ManifestError::UnknownKeyId(signed.key_id.clone()));
         };
@@ -432,10 +701,34 @@ impl ManifestVerifier {
             .try_into()
             .map_err(|_| ManifestError::InvalidSignature("invalid signature byte length".into()))?;
         let signature = Signature::from_bytes(&sig_bytes);
-        let payload = signed.manifest.canonical_signing_bytes()?;
+        let payload = signed.canonical_signing_bytes()?;
         verifying_key
-            .verify(&payload, &signature)
-            .map_err(|_| ManifestError::InvalidSignature("ed25519 verification failed".into()))?;
+            .verify_strict(&payload, &signature)
+            .map_err(|_| {
+                ManifestError::InvalidSignature("strict ed25519 verification failed".into())
+            })?;
+
+        let max_published_at = now + Duration::seconds(i64::from(max_future_skew_secs));
+        if signed.manifest.published_at > max_published_at {
+            return Err(ManifestError::ManifestNotYetValid {
+                published_at: signed.manifest.published_at.to_rfc3339(),
+                now: now.to_rfc3339(),
+            });
+        }
+        if now > signed.manifest.expires_at {
+            return Err(ManifestError::ManifestExpired {
+                expired_at: signed.manifest.expires_at.to_rfc3339(),
+            });
+        }
+
+        if let Some(expected) = expected_channel {
+            if signed.manifest.channel != expected {
+                return Err(ManifestError::ChannelMismatch {
+                    expected: expected.to_string(),
+                    actual: signed.manifest.channel.clone(),
+                });
+            }
+        }
 
         if candidate < current_version {
             return Err(ManifestError::DowngradeRejected {
@@ -461,7 +754,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Verifies an artifact payload's exact byte size and SHA-256 checksum against `entry`.
+/// Verifies an in-memory artifact payload's exact byte size and SHA-256 checksum against `entry`.
 pub fn verify_artifact_bytes(entry: &ArtifactEntry, bytes: &[u8]) -> Result<(), ManifestError> {
     entry.validate()?;
     let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -483,11 +776,265 @@ pub fn verify_artifact_bytes(entry: &ArtifactEntry, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-fn parse_verifying_key(key_id: &str, key_hex: &str) -> Result<VerifyingKey, ManifestError> {
+/// Verifies an artifact's byte size and SHA-256 checksum by streaming from `reader` in fixed
+/// 8 KiB chunks without buffering the entire artifact in memory.
+///
+/// Stops reading immediately if the stream exceeds `entry.size_bytes` to prevent unbounded
+/// reads from an untrusted source.
+pub fn verify_artifact_reader<R: Read>(
+    entry: &ArtifactEntry,
+    mut reader: R,
+) -> Result<(), ManifestError> {
+    entry.validate()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut actual_size: u64 = 0;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+                actual_size = actual_size.saturating_add(chunk_len);
+                if actual_size > entry.size_bytes {
+                    return Err(ManifestError::ArtifactSizeMismatch {
+                        filename: entry.filename.clone(),
+                        expected: entry.size_bytes,
+                        actual: actual_size,
+                    });
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(ManifestError::Io(err.to_string())),
+        }
+    }
+
+    if actual_size != entry.size_bytes {
+        return Err(ManifestError::ArtifactSizeMismatch {
+            filename: entry.filename.clone(),
+            expected: entry.size_bytes,
+            actual: actual_size,
+        });
+    }
+    let actual_digest = hex::encode(hasher.finalize());
+    if actual_digest != entry.sha256_hex {
+        return Err(ManifestError::ArtifactDigestMismatch {
+            filename: entry.filename.clone(),
+            expected: entry.sha256_hex.clone(),
+            actual: actual_digest,
+        });
+    }
+    Ok(())
+}
+
+fn validate_key_id(key_id: &str) -> Result<(), ManifestError> {
     if key_id.trim().is_empty() {
+        return Err(ManifestError::InvalidProfile(
+            "key_id must not be empty".into(),
+        ));
+    }
+    if key_id.len() > MAX_KEY_ID_LEN {
+        return Err(ManifestError::InvalidProfile(
+            "key_id exceeds maximum length (128 bytes)".into(),
+        ));
+    }
+    let Some(&first) = key_id.as_bytes().first() else {
+        return Err(ManifestError::InvalidProfile(
+            "key_id must not be empty".into(),
+        ));
+    };
+    if !first.is_ascii_alphanumeric()
+        || key_id.ends_with('.')
+        || key_id.contains("..")
+        || !key_id.bytes().all(is_safe_identifier_byte)
+    {
+        return Err(ManifestError::InvalidProfile(format!(
+            "key_id '{key_id}' contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_profile_id(profile_id: &str) -> Result<(), ManifestError> {
+    if profile_id.trim().is_empty() {
+        return Err(ManifestError::InvalidProfile(
+            "profile_id must not be empty".into(),
+        ));
+    }
+    if profile_id.len() > MAX_PROFILE_ID_LEN {
+        return Err(ManifestError::InvalidProfile(
+            "profile_id exceeds maximum length (64 bytes)".into(),
+        ));
+    }
+    if profile_id
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+        || profile_id.starts_with('.')
+        || profile_id.ends_with('.')
+        || profile_id.contains("..")
+        || profile_id.contains('/')
+        || profile_id.contains('\\')
+        || profile_id.contains(':')
+    {
+        return Err(ManifestError::InvalidProfile(format!(
+            "unsafe profile_id '{profile_id}'"
+        )));
+    }
+    let Some(&first) = profile_id.as_bytes().first() else {
+        return Err(ManifestError::InvalidProfile(
+            "profile_id must not be empty".into(),
+        ));
+    };
+    if !first.is_ascii_alphanumeric() || !profile_id.bytes().all(is_safe_identifier_byte) {
+        return Err(ManifestError::InvalidProfile(format!(
+            "profile_id '{profile_id}' contains disallowed characters"
+        )));
+    }
+    let stem = profile_id.split('.').next().unwrap_or(profile_id);
+    if is_windows_reserved_device_name(stem) {
+        return Err(ManifestError::InvalidProfile(format!(
+            "profile_id '{profile_id}' uses a Windows reserved device name"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gateway_host(gateway_host: &str) -> Result<(), ManifestError> {
+    if gateway_host.trim().is_empty() {
+        return Err(ManifestError::InvalidProfile(
+            "gateway_host must not be empty".into(),
+        ));
+    }
+    if gateway_host.len() > MAX_GATEWAY_HOST_LEN {
+        return Err(ManifestError::InvalidProfile(
+            "gateway_host exceeds maximum DNS length (253 bytes)".into(),
+        ));
+    }
+    if gateway_host
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ManifestError::InvalidProfile(
+            "gateway_host must not contain whitespace or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_channel(channel: &str) -> Result<(), ManifestError> {
+    if channel.trim().is_empty() {
+        return Err(ManifestError::InvalidManifest(
+            "channel must not be empty".into(),
+        ));
+    }
+    if channel.len() > MAX_CHANNEL_LEN {
+        return Err(ManifestError::InvalidManifest(
+            "channel exceeds maximum length (64 bytes)".into(),
+        ));
+    }
+    let Some(&first) = channel.as_bytes().first() else {
+        return Err(ManifestError::InvalidManifest(
+            "channel must not be empty".into(),
+        ));
+    };
+    if !first.is_ascii_alphanumeric()
+        || channel.ends_with('.')
+        || channel.contains("..")
+        || !channel.bytes().all(is_safe_identifier_byte)
+    {
+        return Err(ManifestError::InvalidManifest(format!(
+            "invalid channel label '{channel}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_target_label(field: &str, value: &str) -> Result<(), ManifestError> {
+    if value.trim().is_empty() {
+        return Err(ManifestError::InvalidManifest(format!(
+            "artifact {field} must not be empty"
+        )));
+    }
+    if value.len() > MAX_TARGET_LABEL_LEN {
+        return Err(ManifestError::InvalidManifest(format!(
+            "artifact {field} exceeds maximum length (64 bytes)"
+        )));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ManifestError::InvalidManifest(format!(
+            "artifact {field} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_artifact_filename(filename: &str) -> Result<(), ManifestError> {
+    if filename.is_empty() || filename.len() > MAX_FILENAME_LEN {
+        return Err(ManifestError::InvalidManifest(format!(
+            "unsafe artifact filename '{filename}'"
+        )));
+    }
+    let unsafe_syntax = filename.starts_with('.')
+        || filename.ends_with('.')
+        || filename.contains("..")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace());
+    if unsafe_syntax {
+        return Err(ManifestError::InvalidManifest(format!(
+            "unsafe artifact filename '{filename}'"
+        )));
+    }
+    let stem = filename.split('.').next().unwrap_or(filename);
+    if is_windows_reserved_device_name(stem) {
+        return Err(ManifestError::InvalidManifest(format!(
+            "artifact filename '{filename}' uses a Windows reserved device name"
+        )));
+    }
+    Ok(())
+}
+
+fn is_safe_identifier_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn parse_verifying_key(key_id: &str, key_hex: &str) -> Result<VerifyingKey, ManifestError> {
+    if validate_key_id(key_id).is_err() {
         return Err(ManifestError::InvalidVerifyingKey {
             key_id: key_id.to_string(),
-            reason: "key_id must not be empty".into(),
+            reason: "invalid key_id format".into(),
         });
     }
     let decoded = hex::decode(key_hex).map_err(|_| ManifestError::InvalidVerifyingKey {
@@ -500,10 +1047,17 @@ fn parse_verifying_key(key_id: &str, key_hex: &str) -> Result<VerifyingKey, Mani
             key_id: key_id.to_string(),
             reason: "expected 32-byte Ed25519 public key".into(),
         })?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| ManifestError::InvalidVerifyingKey {
+    let vk = VerifyingKey::from_bytes(&bytes).map_err(|_| ManifestError::InvalidVerifyingKey {
         key_id: key_id.to_string(),
         reason: "invalid Ed25519 curve point".into(),
-    })
+    })?;
+    if vk.is_weak() {
+        return Err(ManifestError::InvalidVerifyingKey {
+            key_id: key_id.to_string(),
+            reason: "weak small-order Ed25519 public key rejected".into(),
+        });
+    }
+    Ok(vk)
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -527,6 +1081,8 @@ fn canonicalize_json(value: &Value) -> Value {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::io::Cursor;
+
     use chrono::Duration;
     use ipnet::Ipv4Net;
 
@@ -594,6 +1150,7 @@ mod tests {
 
         let entry = signed.manifest.artifact_for("windows", "x86_64").unwrap();
         assert!(verify_artifact_bytes(entry, artifact_bytes).is_ok());
+        assert!(verify_artifact_reader(entry, Cursor::new(artifact_bytes)).is_ok());
 
         let bad_bytes = verify_artifact_bytes(entry, b"tampered binary payload bytes!");
         assert!(matches!(
@@ -635,6 +1192,353 @@ mod tests {
             .verify_upgrade(&rogue_signed, cur, now)
             .unwrap_err();
         assert_eq!(rogue_err, ManifestError::UnknownKeyId("rogue-key".into()));
+    }
+
+    #[test]
+    fn channel_pinning_blocks_nightly_to_stable_substitution() {
+        let signer = ManifestSigner::generate("rel-key-2026").unwrap();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+        let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        let now = Utc::now();
+        let payload = b"nightly-build-artifact";
+        let mut nightly = sample_manifest(now, "1.3.0", payload);
+        nightly.channel = "nightly".into();
+        let signed_nightly = signer.sign(nightly).unwrap();
+
+        // Verifier expecting "stable" rejects validly signed "nightly" manifest.
+        let err = verifier
+            .verify_upgrade_for_channel(&signed_nightly, "stable", SemVer::new(1, 2, 0), now)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ManifestError::ChannelMismatch {
+                expected: "stable".into(),
+                actual: "nightly".into(),
+            }
+        );
+
+        // Verifier expecting "nightly" accepts it cleanly.
+        let ver = verifier
+            .verify_upgrade_for_channel(&signed_nightly, "nightly", SemVer::new(1, 2, 0), now)
+            .unwrap();
+        assert_eq!(ver, SemVer::new(1, 3, 0));
+    }
+
+    #[test]
+    fn key_id_binding_prevents_cross_key_id_metadata_tampering() {
+        let seed = [0x33u8; 32];
+        let signer_a = ManifestSigner::from_seed("key-a", seed).unwrap();
+        let signer_b = ManifestSigner::from_seed("key-b", seed).unwrap();
+        assert_eq!(signer_a.verifying_key_hex(), signer_b.verifying_key_hex());
+
+        let mut pinned = BTreeMap::new();
+        pinned.insert("key-a".to_string(), signer_a.verifying_key_hex());
+        pinned.insert("key-b".to_string(), signer_b.verifying_key_hex());
+        let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        let now = Utc::now();
+        let signed_a = signer_a
+            .sign(sample_manifest(now, "1.2.0", b"payload"))
+            .unwrap();
+        assert!(verifier
+            .verify_upgrade_for_channel(&signed_a, "stable", SemVer::new(1, 1, 0), now)
+            .is_ok());
+
+        // Swapping key_id to "key-b" (even with the exact same Ed25519 key!) MUST fail
+        // because v2 signing bytes cryptographically bind `key_id`.
+        let mut swapped = signed_a;
+        swapped.key_id = "key-b".to_string();
+        assert!(matches!(
+            verifier.verify_upgrade_for_channel(&swapped, "stable", SemVer::new(1, 1, 0), now),
+            Err(ManifestError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn key_rotation_and_revocation_block_revoked_signers() {
+        let key_old = ManifestSigner::generate("rel-key-2025").unwrap();
+        let key_new = ManifestSigner::generate("rel-key-2026").unwrap();
+
+        let mut pinned = BTreeMap::new();
+        pinned.insert(key_old.key_id().to_string(), key_old.verifying_key_hex());
+        let mut verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        verifier
+            .add_pinned_key(key_new.key_id(), &key_new.verifying_key_hex())
+            .unwrap();
+        assert!(verifier.is_pinned("rel-key-2025"));
+        assert!(verifier.is_pinned("rel-key-2026"));
+        assert!(!verifier.is_revoked("rel-key-2025"));
+
+        let now = Utc::now();
+        let manifest = sample_manifest(now, "1.2.0", b"binary");
+        let signed_old = key_old.sign(manifest.clone()).unwrap();
+        let signed_new = key_new.sign(manifest).unwrap();
+
+        assert!(verifier.revoke_key("rel-key-2025"));
+        assert!(!verifier.revoke_key("rel-key-2025"));
+        assert!(verifier.is_revoked("rel-key-2025"));
+        assert!(!verifier.is_pinned("rel-key-2025"));
+
+        // Revoked key is rejected with RevokedKeyId.
+        let err = verifier
+            .verify_upgrade_for_channel(&signed_old, "stable", SemVer::new(1, 1, 0), now)
+            .unwrap_err();
+        assert_eq!(err, ManifestError::RevokedKeyId("rel-key-2025".into()));
+
+        // Re-adding a revoked key_id is forbidden.
+        let readd = verifier.add_pinned_key("rel-key-2025", &key_old.verifying_key_hex());
+        assert_eq!(
+            readd,
+            Err(ManifestError::RevokedKeyId("rel-key-2025".into()))
+        );
+
+        // Rotated replacement key verifies cleanly.
+        assert_eq!(
+            verifier
+                .verify_upgrade_for_channel(&signed_new, "stable", SemVer::new(1, 1, 0), now)
+                .unwrap(),
+            SemVer::new(1, 2, 0)
+        );
+    }
+
+    #[test]
+    fn future_published_at_beyond_skew_is_rejected() {
+        let signer = ManifestSigner::generate("rel-key-2026").unwrap();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+        let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        let now = Utc::now();
+        let mut within_skew = sample_manifest(now, "1.2.0", b"bin");
+        within_skew.published_at = now + Duration::seconds(120);
+        within_skew.expires_at = now + Duration::days(7);
+        let signed_within = signer.sign(within_skew).unwrap();
+        assert!(verifier
+            .verify_upgrade_for_channel(&signed_within, "stable", SemVer::new(1, 1, 0), now)
+            .is_ok());
+
+        let mut far_future = sample_manifest(now, "1.2.0", b"bin");
+        far_future.published_at = now + Duration::seconds(600);
+        far_future.expires_at = now + Duration::days(7);
+        let signed_future = signer.sign(far_future).unwrap();
+        assert!(matches!(
+            verifier.verify_upgrade_for_channel(
+                &signed_future,
+                "stable",
+                SemVer::new(1, 1, 0),
+                now
+            ),
+            Err(ManifestError::ManifestNotYetValid { .. })
+        ));
+
+        // Zero skew rejects even +1 second into the future.
+        assert!(matches!(
+            verifier.verify_upgrade_for_channel_with_skew(
+                &signed_within,
+                "stable",
+                SemVer::new(1, 1, 0),
+                now,
+                0
+            ),
+            Err(ManifestError::ManifestNotYetValid { .. })
+        ));
+    }
+
+    #[test]
+    fn strict_ed25519_rejects_weak_keys_and_non_canonical_signatures() {
+        // Weak small-order Ed25519 identity point must be rejected at key-parse time.
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let mut weak_map = BTreeMap::new();
+        weak_map.insert("weak-key".to_string(), hex::encode(identity_point));
+        assert!(matches!(
+            ManifestVerifier::from_pinned_keys_hex(&weak_map),
+            Err(ManifestError::InvalidVerifyingKey { .. })
+        ));
+
+        // Non-canonical / malleable signature (S >= L, or small-order R) is rejected by verify_strict.
+        let signer = ManifestSigner::generate("rel-key-2026").unwrap();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(signer.key_id().to_string(), signer.verifying_key_hex());
+        let verifier = ManifestVerifier::from_pinned_keys_hex(&pinned).unwrap();
+
+        let now = Utc::now();
+        let signed = signer.sign(sample_manifest(now, "1.2.0", b"bin")).unwrap();
+
+        // Replace R with identity point and S with 0 (classic small-order forgery vector).
+        let mut bad_sig_bytes = [0u8; 64];
+        bad_sig_bytes[0] = 1;
+        let mut forged = signed.clone();
+        forged.signature_b64 = BASE64.encode(bad_sig_bytes);
+        assert!(matches!(
+            verifier.verify_upgrade_for_channel(&forged, "stable", SemVer::new(1, 1, 0), now),
+            Err(ManifestError::InvalidSignature(_))
+        ));
+
+        // Flip high bits of S so S >= L (non-canonical scalar).
+        let mut non_canonical = BASE64.decode(&signed.signature_b64).unwrap();
+        non_canonical[63] |= 0xf0;
+        let mut malleable = signed;
+        malleable.signature_b64 = BASE64.encode(non_canonical);
+        assert!(matches!(
+            verifier.verify_upgrade_for_channel(&malleable, "stable", SemVer::new(1, 1, 0), now),
+            Err(ManifestError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn streaming_artifact_reader_handles_multi_chunk_and_bounded_oversized_streams() {
+        // Multi-chunk payload (> 3x STREAM_CHUNK_BYTES) streams without loading full file into RAM.
+        let payload: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 3 + 137))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let entry = ArtifactEntry {
+            target_os: "linux".into(),
+            target_arch: "x86_64".into(),
+            filename: "weir-1.2.0-linux-x86_64.tar.gz".into(),
+            sha256_hex: sha256_hex(&payload),
+            size_bytes: u64::try_from(payload.len()).unwrap(),
+        };
+
+        assert!(verify_artifact_reader(&entry, Cursor::new(&payload)).is_ok());
+
+        // Truncated stream fails with ArtifactSizeMismatch.
+        assert!(matches!(
+            verify_artifact_reader(&entry, Cursor::new(&payload[..payload.len() - 1])),
+            Err(ManifestError::ArtifactSizeMismatch { .. })
+        ));
+
+        // Infinite stream fails promptly with ArtifactSizeMismatch instead of reading forever.
+        struct InfiniteZeroReader;
+        impl Read for InfiniteZeroReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        assert!(matches!(
+            verify_artifact_reader(&entry, InfiniteZeroReader),
+            Err(ManifestError::ArtifactSizeMismatch { .. })
+        ));
+
+        // Same-size flipped byte fails with ArtifactDigestMismatch.
+        let mut corrupted = payload;
+        corrupted[STREAM_CHUNK_BYTES + 5] ^= 0x01;
+        assert!(matches!(
+            verify_artifact_reader(&entry, Cursor::new(&corrupted)),
+            Err(ManifestError::ArtifactDigestMismatch { .. })
+        ));
+
+        // Underlying I/O error surfaces as ManifestError::Io.
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(ErrorKind::BrokenPipe, "stream broken"))
+            }
+        }
+        assert!(matches!(
+            verify_artifact_reader(&entry, FailingReader),
+            Err(ManifestError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unsafe_filenames_profile_ids_gateway_hosts_and_key_ids() {
+        let valid_sha = sha256_hex(b"ok");
+        for bad_name in [
+            "",
+            ".hidden",
+            "installer.msi.",
+            "../evil.msi",
+            "dir/evil.msi",
+            "dir\\evil.msi",
+            "C:evil.msi",
+            "evil.msi:ads",
+            "evil name.msi",
+            "evil\n.msi",
+            "CON",
+            "con.msi",
+            "PRN.tar.gz",
+            "aux",
+            "NUL.zip",
+            "COM1",
+            "com9.bin",
+            "LPT1.exe",
+            "lpt9",
+        ] {
+            let entry = ArtifactEntry {
+                target_os: "windows".into(),
+                target_arch: "x86_64".into(),
+                filename: bad_name.into(),
+                sha256_hex: valid_sha.clone(),
+                size_bytes: 2,
+            };
+            assert!(
+                matches!(entry.validate(), Err(ManifestError::InvalidManifest(_))),
+                "filename {bad_name:?} should be rejected"
+            );
+        }
+
+        let signer = ManifestSigner::generate("rel-key-2026").unwrap();
+        let base = sample_profile(&signer);
+
+        for bad_profile_id in [
+            "",
+            ".hidden",
+            "profile.",
+            "../escape",
+            "C:profile",
+            "bad profile",
+            "bad\nprofile",
+            "CON",
+            "nul.v1",
+            "COM4.cfg",
+            "LPT2",
+        ] {
+            let mut p = base.clone();
+            p.profile_id = bad_profile_id.into();
+            assert!(
+                matches!(p.validate(), Err(ManifestError::InvalidProfile(_))),
+                "profile_id {bad_profile_id:?} should be rejected"
+            );
+        }
+
+        for bad_host in [
+            "",
+            "   ",
+            "vpn example.com",
+            "vpn.example.com\n",
+            "vpn.example.com\0",
+            &"a".repeat(MAX_GATEWAY_HOST_LEN + 1),
+        ] {
+            let mut p = base.clone();
+            p.gateway_host = bad_host.into();
+            assert!(
+                matches!(p.validate(), Err(ManifestError::InvalidProfile(_))),
+                "gateway_host {bad_host:?} should be rejected"
+            );
+        }
+
+        for bad_key_id in [
+            "",
+            "   ",
+            ".hidden",
+            "key.",
+            "key..id",
+            "key\nid",
+            "key id",
+            "../key",
+            "key:1",
+            &"k".repeat(MAX_KEY_ID_LEN + 1),
+        ] {
+            assert!(
+                ManifestSigner::generate(bad_key_id).is_err(),
+                "key_id {bad_key_id:?} should be rejected"
+            );
+        }
     }
 
     #[test]

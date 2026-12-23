@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/weir-helper-proto"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["ipc", "protocol", "vpn", "zero-trust", "framing"]
+categories = ["network-programming", "encoding"]
 
 [lints]
 workspace = true

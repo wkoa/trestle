@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  tunnel_pool      : {tunnel_pool}");
     println!("  probe_endpoint   : {host}:{port}");
 
-    // Confirm default-route hijacking (0.0.0.0/0) is strictly rejected by policy validation.
+    // Confirm default-route hijacking (0.0.0.0/0) and special-use CIDRs are rejected.
     let default_route: Ipv4Net = "0.0.0.0/0".parse()?;
     let rejected = SplitPolicy::new(vec![default_route], tunnel_pool, probe_host, 443);
     match rejected {
@@ -76,6 +76,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Ok(_) => {
             let msg = "default route 0.0.0.0/0 unexpectedly accepted";
+            return Err(msg.into());
+        }
+    }
+
+    let link_local: Ipv4Net = "169.254.0.0/16".parse()?;
+    match SplitPolicy::new(vec![link_local], tunnel_pool, probe_host, 443) {
+        Err(PolicyError::ReservedPrefixForbidden(p)) => {
+            println!("  reserved_cidr    : rejected cleanly ({p})");
+        }
+        other => {
+            let msg = format!("expected ReservedPrefixForbidden for {link_local}, got {other:?}");
             return Err(msg.into());
         }
     }

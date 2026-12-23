@@ -1,12 +1,17 @@
 [package]
 name = "weir-hpke"
-description = "X25519 + HKDF-SHA256 + AES-256-GCM device keypair and authenticated challenge-response sealing"
+description = "Clean-room single-shot X25519 + HKDF-SHA256 + AES-256-GCM device challenge-response sealing (not wire-format RFC 9180 HPKE)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/weir-hpke"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["x25519", "hkdf", "aes-gcm", "zero-trust", "cryptography"]
+categories = ["cryptography", "authentication"]
 
 [lints]
 workspace = true

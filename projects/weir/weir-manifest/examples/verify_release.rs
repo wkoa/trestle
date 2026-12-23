@@ -1,15 +1,17 @@
 //! Runnable Weir Manifest demo: validates an RFC 5737 deployment profile,
-//! signs a multi-platform release manifest with an ephemeral Ed25519 key,
-//! verifies a valid upgrade + SHA-256 artifact, and rejects tampering & downgrades.
+//! signs a release manifest with an ephemeral Ed25519 key (`weir-release-manifest-v2`),
+//! verifies a channel-pinned upgrade + streaming SHA-256 artifact, and rejects
+//! channel substitution, key revocation, tampering, and downgrades.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::process::ExitCode;
 
 use chrono::{Duration, Utc};
 use ipnet::Ipv4Net;
 use weir_manifest::{
-    sha256_hex, verify_artifact_bytes, ArtifactEntry, DeploymentProfile, ManifestSigner,
-    ReleaseManifest, SemVer,
+    sha256_hex, verify_artifact_reader, ArtifactEntry, DeploymentProfile, ManifestError,
+    ManifestSigner, ReleaseManifest, SemVer,
 };
 use weir_policy::SplitPolicy;
 
@@ -45,7 +47,7 @@ fn run_demo() -> Result<(), String> {
 
     let json = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
     let parsed_profile = DeploymentProfile::from_json_str(&json).map_err(|e| e.to_string())?;
-    let verifier = parsed_profile
+    let mut verifier = parsed_profile
         .build_manifest_verifier()
         .map_err(|e| e.to_string())?;
 
@@ -65,31 +67,56 @@ fn run_demo() -> Result<(), String> {
             size_bytes: u64::try_from(artifact_payload.len()).unwrap_or(0),
         }],
     };
-    let signed = signer.sign(manifest).map_err(|e| e.to_string())?;
+    let signed = signer.sign(manifest.clone()).map_err(|e| e.to_string())?;
 
     let current = SemVer::new(1, 1, 0);
     let next = verifier
-        .verify_upgrade(&signed, current, now)
+        .verify_upgrade_for_channel(&signed, "stable", current, now)
         .map_err(|e| e.to_string())?;
     let entry = signed
         .manifest
         .artifact_for("linux", "x86_64")
         .ok_or_else(|| "missing linux/x86_64 artifact".to_string())?;
-    verify_artifact_bytes(entry, artifact_payload).map_err(|e| e.to_string())?;
+    verify_artifact_reader(entry, Cursor::new(artifact_payload)).map_err(|e| e.to_string())?;
     let name = &entry.filename;
-    println!("Verified upgrade {current} -> {next} (artifact: {name})");
+    println!("Verified channel-pinned upgrade {current} -> {next} (streamed artifact: {name})");
 
-    let downgrade = verifier.verify_upgrade(&signed, SemVer::new(1, 3, 0), now);
-    match downgrade {
-        Err(err) => println!("Downgrade check passed (rejected): {err}"),
-        Ok(_) => return Err("downgrade should have been rejected".into()),
+    // 1. Downgrade check.
+    match verifier.verify_upgrade_for_channel(&signed, "stable", SemVer::new(1, 3, 0), now) {
+        Err(err @ ManifestError::DowngradeRejected { .. }) => {
+            println!("Downgrade check passed (rejected): {err}");
+        }
+        other => return Err(format!("expected DowngradeRejected, got {other:?}")),
     }
 
-    let mut tampered = signed;
+    // 2. Channel substitution check (validly signed nightly manifest rejected by stable pin).
+    let mut nightly = manifest;
+    nightly.channel = "nightly".into();
+    let signed_nightly = signer.sign(nightly).map_err(|e| e.to_string())?;
+    match verifier.verify_upgrade_for_channel(&signed_nightly, "stable", current, now) {
+        Err(err @ ManifestError::ChannelMismatch { .. }) => {
+            println!("Channel substitution check passed (rejected): {err}");
+        }
+        other => return Err(format!("expected ChannelMismatch, got {other:?}")),
+    }
+
+    // 3. Tampered manifest check (strict Ed25519).
+    let mut tampered = signed.clone();
     tampered.manifest.channel = "beta".into();
-    match verifier.verify_upgrade(&tampered, current, now) {
-        Err(err) => println!("Tamper check passed (rejected): {err}"),
-        Ok(_) => return Err("tampered manifest should have been rejected".into()),
+    match verifier.verify_upgrade_for_channel(&tampered, "stable", current, now) {
+        Err(err @ ManifestError::InvalidSignature(_)) => {
+            println!("Tamper check passed (rejected): {err}");
+        }
+        other => return Err(format!("expected InvalidSignature, got {other:?}")),
+    }
+
+    // 4. Key revocation check.
+    verifier.revoke_key(signer.key_id());
+    match verifier.verify_upgrade_for_channel(&signed, "stable", current, now) {
+        Err(err @ ManifestError::RevokedKeyId(_)) => {
+            println!("Key revocation check passed (rejected): {err}");
+        }
+        other => return Err(format!("expected RevokedKeyId, got {other:?}")),
     }
 
     Ok(())

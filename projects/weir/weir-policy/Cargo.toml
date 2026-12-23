@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/weir-policy"
+readme = "../README.md"
 authors.workspace = true
+keywords = ["split-tunnel", "vpn", "routing", "zero-trust", "cidr"]
+categories = ["network-programming"]
 
 [lints]
 workspace = true

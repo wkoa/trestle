@@ -1,14 +1,23 @@
 //! Weir HPKE device challenge-response handshake demonstration.
 //!
+//! Demonstrates Weir's single-shot `X25519 + HKDF-SHA256 + AES-256-GCM`
+//! construction (`weir-hpke-v1:x25519-hkdf-sha256-aes256gcm`, not wire-format
+//! RFC 9180 HPKE), zeroizing plaintext opening, AAD tamper rejection, and
+//! bounded single-use replay defense.
+//!
 //! Run with:
 //! `cargo run -p weir-hpke --example handshake_demo`
 
 use std::error::Error;
 
-use weir_hpke::{digest_request, open_challenge, seal_challenge};
-use weir_hpke::{ChallengeContext, DeviceKeypair, HpkeError};
+use weir_hpke::{
+    digest_request, open_challenge_zeroizing, seal_challenge, ChallengeContext,
+    ChallengeReplayGuard, DeviceKeypair, HpkeError, SUITE_ID,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("Suite: {SUITE_ID} (clean-room single-shot construction, not RFC 9180 wire format)");
+
     // 1. Generate a fresh ephemeral X25519 device keypair (zeroized on drop).
     let device = DeviceKeypair::generate();
     let recipient_pk = device.public_key();
@@ -38,26 +47,47 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("   ephemeral_pub  : {eph_hex}");
     println!("   ciphertext_len : {ct_len} bytes (includes 16-byte GCM tag)");
 
-    // 4. Open and authenticate the challenge on the recipient device.
-    let opened = open_challenge(&device, &context, &sealed)?;
-    if opened != challenge {
+    // 4. Open and authenticate with a bounded single-use replay guard and zeroizing buffer.
+    let mut replay_guard = ChallengeReplayGuard::new(256)?;
+    let now_unix = 1_700_000_000;
+    let expires_at = now_unix + 60;
+    let opened =
+        replay_guard.open_challenge_zeroizing(&device, &context, &sealed, expires_at, now_unix)?;
+    if &opened[..] != challenge {
         let msg = "opened challenge bytes did not match original payload";
         return Err(msg.into());
     }
-    let opened_text = String::from_utf8(opened)?;
-    println!("4. Opened and authenticated challenge on device");
+    let opened_text = std::str::from_utf8(&opened)?;
+    println!("4. Opened and authenticated challenge on device (zeroizing buffer)");
     println!("   plaintext      : {opened_text}");
 
-    // 5. Demonstrate that tampering with the ChallengeContext fails authentication cleanly.
+    // 5. Demonstrate that replaying the same challenge_id is rejected immediately.
+    match replay_guard.open_challenge_zeroizing(
+        &device,
+        &context,
+        &sealed,
+        expires_at,
+        now_unix + 1,
+    ) {
+        Err(HpkeError::ReplayDetected { challenge_id }) => {
+            println!("5. Challenge replay rejected cleanly: '{challenge_id}'");
+        }
+        other => {
+            let msg = format!("expected ReplayDetected, got: {other:?}");
+            return Err(msg.into());
+        }
+    }
+
+    // 6. Demonstrate that tampering with the ChallengeContext fails authentication cleanly.
     let mut tampered_domain = context.clone();
     tampered_domain.domain = "other.example.com".to_string();
-    match open_challenge(&device, &tampered_domain, &sealed) {
+    match open_challenge_zeroizing(&device, &tampered_domain, &sealed) {
         Err(err) => {
             if err != HpkeError::OpenFailed {
                 let msg = format!("unexpected error for tampered domain: {err}");
                 return Err(msg.into());
             }
-            println!("5. Tampered domain rejected cleanly: {err}");
+            println!("6. Tampered domain rejected cleanly: {err}");
         }
         Ok(_) => {
             let msg = "tampered domain context unexpectedly authenticated";
@@ -67,13 +97,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut tampered_digest = context;
     tampered_digest.request_digest[0] ^= 0x01;
-    match open_challenge(&device, &tampered_digest, &sealed) {
+    match open_challenge_zeroizing(&device, &tampered_digest, &sealed) {
         Err(err) => {
             if err != HpkeError::OpenFailed {
                 let msg = format!("unexpected error for tampered digest: {err}");
                 return Err(msg.into());
             }
-            println!("6. Tampered request digest rejected cleanly: {err}");
+            println!("7. Tampered request digest rejected cleanly: {err}");
         }
         Ok(_) => {
             let msg = "tampered request digest unexpectedly authenticated";
