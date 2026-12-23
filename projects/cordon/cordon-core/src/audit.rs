@@ -393,11 +393,7 @@ impl AuditSink for AuditLog {
             expected_prev = entry.entry_hash.as_str();
         }
 
-        if expected_seq != guard.next_seq || expected_prev != guard.last_hash {
-            return Ok(false);
-        }
-
-        Ok(true)
+        Ok(expected_seq == guard.next_seq && expected_prev == guard.last_hash)
     }
 }
 

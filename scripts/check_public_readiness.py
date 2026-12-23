@@ -6,7 +6,7 @@ Checks:
 2. Every sub-project under `projects/` has a README.md declaring maturity status.
 3. Every workspace crate inherits workspace metadata/lints, declares crates.io
    packaging metadata (`description`, `keywords`, `categories`, `readme`,
-   `homepage`, `documentation`), and does not escape its crate root via
+   `documentation`), and does not escape its crate root via
    `include_str!` / `include_bytes!` with `..`.
 4. Full Git history (`git log --all -p`) contains no forbidden secrets,
    copyleft headers, RFC 1918 private IPs, or optional TRESTLE_EXTRA_DENY_PATTERNS.
@@ -59,7 +59,9 @@ HISTORY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-DEFAULT_EMAIL_RE = re.compile(r"^(?:\d+\+)?[A-Za-z0-9._%+-]+@users\.noreply\.github\.com$")
+DEFAULT_EMAIL_RE = re.compile(
+    r"^(?:(?:\d+\+)?[A-Za-z0-9._%+\[\]-]+@users\.noreply\.github\.com|noreply@github\.com)$"
+)
 
 SKIP_DIFF_PATHS = {
     "scripts/check_leaks.py",
@@ -79,7 +81,6 @@ REQUIRED_CRATE_KEYS = [
     "rust-version.workspace = true",
     "license.workspace = true",
     "repository.workspace = true",
-    "homepage.workspace = true",
     "documentation =",
     "readme =",
     "keywords =",

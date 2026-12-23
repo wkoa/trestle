@@ -28,7 +28,6 @@ edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wkoa/trestle"
-homepage = "https://github.com/wkoa/trestle"
 authors = ["Trestle Contributors"]
 
 [workspace.lints.rust]
@@ -57,27 +56,18 @@ sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
-tracing = "0.1"
 uuid = { version = "1.11", features = ["serde", "v4"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Internal workspace crates (strictly acyclic DAG)
 cordon-core = { path = "projects/cordon/cordon-core", version = "0.1.0" }
-cordon-mcp = { path = "projects/cordon/cordon-mcp", version = "0.1.0" }
-cordon-tauri-bridge = { path = "projects/cordon/cordon-tauri-bridge", version = "0.1.0" }
 waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
 waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
 waybook-eval = { path = "projects/waybook/waybook-eval", version = "0.1.0" }
 waybook-store = { path = "projects/waybook/waybook-store", version = "0.1.0" }
-waybook-cordon = { path = "projects/waybook/waybook-cordon", version = "0.1.0" }
-weir-hpke = { path = "projects/weir/weir-hpke", version = "0.1.0" }
 weir-policy = { path = "projects/weir/weir-policy", version = "0.1.0" }
-weir-helper-proto = { path = "projects/weir/weir-helper-proto", version = "0.1.0" }
-weir-manifest = { path = "projects/weir/weir-manifest", version = "0.1.0" }
 telepane-proto = { path = "projects/telepane/telepane-proto", version = "0.1.0" }
 telepane-capture = { path = "projects/telepane/telepane-capture", version = "0.1.0" }
 telepane-input = { path = "projects/telepane/telepane-input", version = "0.1.0" }
 telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "0.1.0" }
-telepane-session = { path = "projects/telepane/telepane-session", version = "0.1.0" }
-workgraph-schema = { path = "projects/workgraph/workgraph-schema", version = "0.1.0" }
