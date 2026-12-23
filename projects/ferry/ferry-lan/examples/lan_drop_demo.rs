@@ -82,14 +82,22 @@ async fn run_demo() -> Result<(), String> {
     let pin = PinVerifier::new("884422", 3).map_err(|e| e.to_string())?;
     let sessions = ReceiveSessionManager::new(ReceivePolicy::default(), Some(pin));
     let server = Arc::new(
-        FerryServer::new(receiver_ann, &temp_dir, sessions, Arc::new(AutoApproveConsent))
-            .map_err(|e| e.to_string())?,
+        FerryServer::new(
+            receiver_ann,
+            &temp_dir,
+            sessions,
+            Arc::new(AutoApproveConsent),
+        )
+        .map_err(|e| e.to_string())?,
     );
     let server_task = tokio::spawn(Arc::clone(&server).serve_tcp_listener(listener, Some(3)));
 
     let client = FerryClient::new(server_addr);
     let info = client.fetch_info().await.map_err(|e| e.to_string())?;
-    println!("2. Verified peer info: '{}' (v{})", info.alias, info.version);
+    println!(
+        "2. Verified peer info: '{}' (v{})",
+        info.alias, info.version
+    );
 
     let payload = b"Quarterly hardware BOM & algorithm demo slides";
     let digest = hex::encode(Sha256::digest(payload));

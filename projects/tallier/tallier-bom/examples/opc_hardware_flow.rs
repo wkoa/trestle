@@ -50,8 +50,8 @@ Reference,SKU,Qty,scrap_bps
 U1,MCU-F405,1,0
 \"C1,C2,C3,C4,C5\",CAP-100N,5,400
 ";
-    let pcba_bom = parse_bom_csv("bom-pcba-1", "PCBA-EDGE", "1.0", pcba_csv)
-        .map_err(|e| e.to_string())?;
+    let pcba_bom =
+        parse_bom_csv("bom-pcba-1", "PCBA-EDGE", "1.0", pcba_csv).map_err(|e| e.to_string())?;
     catalog.insert_bom(pcba_bom).map_err(|e| e.to_string())?;
     catalog
         .insert_bom(BomSpec {
@@ -92,8 +92,8 @@ U1,MCU-F405,1,0
         ("expense:smt", "Outsourced SMT", AccountKind::Expense, true),
         ("expense:gpu", "GPU Training", AccountKind::Expense, true),
     ] {
-        let acct = Account::new(id, name, kind, usd.clone(), allow_neg)
-            .map_err(|e| e.to_string())?;
+        let acct =
+            Account::new(id, name, kind, usd.clone(), allow_neg).map_err(|e| e.to_string())?;
         ledger.register_account(acct).map_err(|e| e.to_string())?;
     }
 
@@ -122,8 +122,14 @@ U1,MCU-F405,1,0
         ("bin:mfg-out:VISION-BOX-V1", true),
         ("bin:finished:VISION-BOX-V1", false),
     ] {
-        let acct = Account::new(id, id, AccountKind::InventoryBin, fg_unit.clone(), allow_neg)
-            .map_err(|e| e.to_string())?;
+        let acct = Account::new(
+            id,
+            id,
+            AccountKind::InventoryBin,
+            fg_unit.clone(),
+            allow_neg,
+        )
+        .map_err(|e| e.to_string())?;
         ledger.register_account(acct).map_err(|e| e.to_string())?;
     }
 

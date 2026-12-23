@@ -850,7 +850,10 @@ mod tests {
 
     #[test]
     fn sanitize_file_name_blocks_traversal_and_windows_reserved_names() {
-        assert_eq!(sanitize_file_name("slides-v2.pdf").unwrap(), "slides-v2.pdf");
+        assert_eq!(
+            sanitize_file_name("slides-v2.pdf").unwrap(),
+            "slides-v2.pdf"
+        );
         assert!(sanitize_file_name("../escape.txt").is_err());
         assert!(sanitize_file_name("dir/file.bin").is_err());
         assert!(sanitize_file_name("dir\\file.bin").is_err());

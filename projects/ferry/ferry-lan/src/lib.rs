@@ -120,7 +120,10 @@ mod tests {
 
         // Wrong PIN rejected with 401.
         let bad_pin = client.prepare_upload(&req, Some("000000")).await;
-        assert!(matches!(bad_pin, Err(LanError::RemoteStatus { status: 401, .. })));
+        assert!(matches!(
+            bad_pin,
+            Err(LanError::RemoteStatus { status: 401, .. })
+        ));
 
         // Valid PIN approves session and returns single-use token.
         let prep = client.prepare_upload(&req, Some("123456")).await.unwrap();

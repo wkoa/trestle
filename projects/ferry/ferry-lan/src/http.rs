@@ -422,7 +422,7 @@ async fn read_http_head<S: AsyncRead + Unpin>(
     if total_read > MAX_HEADER_BYTES {
         return Err(LanError::Http("HTTP header exceeds limit".into()));
     }
-    let mut parts = request_line.trim_end().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
     else {
         return Err(LanError::Http("malformed HTTP request line".into()));
@@ -468,7 +468,9 @@ async fn read_bounded_body<S: AsyncRead + Unpin>(
     let len = usize::try_from(content_length)
         .map_err(|_| LanError::Http("body size overflows usize".into()))?;
     if len > max_bytes {
-        return Err(LanError::Http("JSON body exceeds maximum allowed size".into()));
+        return Err(LanError::Http(
+            "JSON body exceeds maximum allowed size".into(),
+        ));
     }
     let mut buf = vec![0_u8; len];
     reader.read_exact(&mut buf).await?;
@@ -488,11 +490,13 @@ async fn stream_to_temp_file<S: AsyncRead + Unpin>(
     let mut total_written: u64 = 0;
 
     while remaining > 0 {
-        let to_read = usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64))
-            .unwrap_or(STREAM_CHUNK_BYTES);
+        let to_read =
+            usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
         let n = reader.read(&mut buf[..to_read]).await?;
         if n == 0 {
-            return Err(LanError::Http("unexpected EOF while streaming upload".into()));
+            return Err(LanError::Http(
+                "unexpected EOF while streaming upload".into(),
+            ));
         }
         file.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
