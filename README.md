@@ -13,6 +13,8 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 | **Weir** | [`projects/weir`](projects/weir/README.md) | Clean-room zero-trust split-tunnel routing policy, `weir-hpke-v1` X25519 device challenge-response authentication with replay protection, Ed25519 signed release manifest verifier, and least-privilege helper IPC contract | Alpha (`v0.1.0`) |
 | **Telepane** | [`projects/telepane`](projects/telepane/README.md) | Permissively licensed (`MIT OR Apache-2.0`) lightweight attended remote assistance core traits, bounded protocol framing, desktop-guarded input dispatcher, WebRTC DataChannel loopback, and consent-first Host/Controller session engine | Alpha (`v0.1.0`) |
 | **Workgraph** | [`projects/workgraph`](projects/workgraph/README.md) | Agent-Native workspace collaboration schema (`workgraph://<kind>/<id>` entity URIs, bidirectional Markdown/Block document patching with optimistic concurrency, interactive IM cards, and in-memory backlink graph) | Alpha (`v0.1.0`) |
+| **Ferry** | [`projects/ferry`](projects/ferry/README.md) | Clean-room LocalSend Protocol v2 compatible LAN drop core (UDP discovery, TOFU fingerprint pinning, constant-time PIN lockout, safe filename sanitization, consent-first streaming HTTP/1.1 transfer) | Alpha (`v0.1.0`) |
+| **Tallier** | [`projects/tallier`](projects/tallier/README.md) | Fixed-point double-entry ledger unifying cash/project P&L and physical inventory conservation, SHA-256 hash chain, hardware serial lineage, multi-level BOM/CSV importer, MRP-lite shortage planner, and light manufacturing work orders | Alpha (`v0.1.0`) |
 
 ## Architecture & Dependency DAG
 
@@ -21,6 +23,8 @@ cordon    (zero internal deps — standalone action bus, MCP server & Tauri brid
 weir      (zero internal deps — standalone split-tunnel policy, HPKE auth, helper IPC & release verifier)
 telepane  (zero internal deps — standalone remote assistance protocol, capture/input/RTC traits & session engine)
 workgraph (zero internal deps — standalone Agent-Native workspace entity, document, card & graph schemas)
+ferry     (zero internal deps — standalone LocalSend v2 compatible LAN discovery & streaming drop engine)
+tallier   (zero internal deps — standalone double-entry ledger, inventory conservation, BOM/MRP & work orders)
 waybook   (depends only on abstract StepExecutor; optional waybook-cordon adapter bridges to cordon-core)
 ```
 
@@ -34,7 +38,7 @@ python3 scripts/check_leaks.py
 python3 scripts/check_dag.py
 python3 scripts/check_public_readiness.py
 
-# Build, lint, test (unit + doc-tests), and check rustdoc across all 20 crates
+# Build, lint, test (unit + doc-tests), and check rustdoc across all 24 crates
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -53,6 +57,8 @@ cargo run -p telepane-rtc --example loopback_session
 cargo run -p telepane-ws --example ws_loopback_session
 cargo run -p telepane-session --example attended_session
 cargo run -p workgraph-schema --example workspace_flow
+cargo run -p ferry-lan --example lan_drop_demo
+cargo run -p tallier-bom --example opc_hardware_flow
 ```
 
 ## Documentation
@@ -65,6 +71,6 @@ cargo run -p workgraph-schema --example workspace_flow
 ## Licensing & Governance
 
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-- All 20 core crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
+- All 24 core crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
 - CI enforces [`deny.toml`](deny.toml) to prevent strong copyleft (`AGPL` / `GPL` / `LGPL`) contamination.
 - See [SECURITY.md](SECURITY.md) for Private Vulnerability Reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules.

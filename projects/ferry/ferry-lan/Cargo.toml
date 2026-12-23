@@ -1,0 +1,27 @@
+[package]
+name = "ferry-lan"
+description = "Async LocalSend v2 UDP discovery, peer registry, and streaming HTTP/1.1 LAN file transfer client and server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ferry-lan"
+readme = "../README.md"
+authors.workspace = true
+keywords = ["localsend", "lan", "file-transfer", "udp", "streaming"]
+categories = ["network-programming", "asynchronous"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+ferry-proto.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

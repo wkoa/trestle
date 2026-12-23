@@ -21,6 +21,10 @@ members = [
     "projects/telepane/telepane-ws",
     "projects/telepane/telepane-session",
     "projects/workgraph/workgraph-schema",
+    "projects/ferry/ferry-proto",
+    "projects/ferry/ferry-lan",
+    "projects/tallier/tallier-core",
+    "projects/tallier/tallier-bom",
 ]
 
 [workspace.package]
@@ -74,3 +78,5 @@ telepane-proto = { path = "projects/telepane/telepane-proto", version = "0.1.0" 
 telepane-capture = { path = "projects/telepane/telepane-capture", version = "0.1.0" }
 telepane-input = { path = "projects/telepane/telepane-input", version = "0.1.0" }
 telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "0.1.0" }
+ferry-proto = { path = "projects/ferry/ferry-proto", version = "0.1.0" }
+tallier-core = { path = "projects/tallier/tallier-core", version = "0.1.0" }

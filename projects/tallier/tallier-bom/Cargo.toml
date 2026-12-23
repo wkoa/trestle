@@ -1,0 +1,24 @@
+[package]
+name = "tallier-bom"
+description = "Multi-level hardware BOM explosion, KiCad/EDA CSV importer, MRP-lite shortage planning, and lightweight manufacturing work orders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/tallier-bom"
+readme = "../README.md"
+authors.workspace = true
+keywords = ["bom", "mrp", "hardware", "inventory", "manufacturing"]
+categories = ["finance", "data-structures"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tallier-core.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

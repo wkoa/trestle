@@ -2,11 +2,11 @@
 """Verify AGENTS.md Article III.3 strictly acyclic inter-project dependency boundaries.
 
 Rules enforced via `cargo metadata --no-deps`:
-1. `cordon`, `weir`, `telepane`, and `workgraph` crates must have ZERO
-   dependencies (normal, dev, or build) on any other sub-project.
+1. `cordon`, `weir`, `telepane`, `workgraph`, `ferry`, and `tallier` crates
+   must have ZERO dependencies (normal, dev, or build) on any other sub-project.
 2. Core `waybook` crates (`waybook-spec`, `waybook-runtime`, `waybook-eval`,
    `waybook-store`, `waybook-cli`) must have ZERO dependencies on `cordon`,
-   `waybook-cordon`, `weir`, `telepane`, or `workgraph`.
+   `waybook-cordon`, `weir`, `telepane`, `workgraph`, `ferry`, or `tallier`.
 3. Only the optional adapter crate `waybook-cordon` may bridge `waybook` and
    `cordon` (`cordon-core`).
 4. The workspace internal crate dependency graph must be strictly acyclic.
@@ -22,7 +22,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-ISOLATED_PROJECTS = {"cordon", "weir", "telepane", "workgraph"}
+ISOLATED_PROJECTS = {"cordon", "weir", "telepane", "workgraph", "ferry", "tallier"}
 WAYBOOK_ADAPTER_CRATES = {"waybook-cordon"}
 WAYBOOK_ALLOWED_CORDON_DEPS = {"cordon-core"}
 

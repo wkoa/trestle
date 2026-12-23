@@ -78,6 +78,8 @@ jobs:
           cargo run -p telepane-ws --example ws_loopback_session
           cargo run -p telepane-session --example attended_session
           cargo run -p workgraph-schema --example workspace_flow
+          cargo run -p ferry-lan --example lan_drop_demo
+          cargo run -p tallier-bom --example opc_hardware_flow
 
   rust-macos:
     name: Rust (macos-latest)
@@ -117,3 +119,5 @@ jobs:
           cargo run -p telepane-ws --example ws_loopback_session
           cargo run -p telepane-session --example attended_session
           cargo run -p workgraph-schema --example workspace_flow
+          cargo run -p ferry-lan --example lan_drop_demo
+          cargo run -p tallier-bom --example opc_hardware_flow

@@ -1,0 +1,25 @@
+[package]
+name = "tallier-core"
+description = "Clean-room fixed-point double-entry ledger unifying cash accounting, physical inventory movements, project P&L, and hardware serial lineage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/tallier-core"
+readme = "../README.md"
+authors.workspace = true
+keywords = ["accounting", "double-entry", "inventory", "ledger", "erp"]
+categories = ["finance", "data-structures"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

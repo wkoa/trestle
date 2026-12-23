@@ -1,6 +1,6 @@
 # Trestle Architecture
 
-Trestle is a clean-room Rust monorepo (`MIT OR Apache-2.0`) composed of **five independent sub-projects** (`20` workspace crates) designed for Agent-Native desktop workspaces, executable Living SOPs, zero-trust split-tunnel networking, and lightweight attended remote assistance.
+Trestle is a clean-room Rust monorepo (`MIT OR Apache-2.0`) composed of **seven independent sub-projects** (`24` workspace crates) designed for Agent-Native desktop workspaces, executable Living SOPs, zero-trust split-tunnel networking, lightweight attended remote assistance, LAN peer file drop, and fixed-point ledger/BOM operations.
 
 Every sub-project is built to stand alone — with its own brand-neutral identity, README, tests, and runnable examples — so downstream products can consume individual crates or split a sub-project into its own repository via `git subtree split` without refactoring.
 
@@ -54,11 +54,21 @@ flowchart TB
   subgraph Workgraph["Workgraph (Workspace Schema)"]
     workgraph_schema["workgraph-schema"]
   end
+
+  subgraph Ferry["Ferry (LocalSend v2 LAN Drop)"]
+    ferry_proto["ferry-proto"]
+    ferry_lan["ferry-lan"] --> ferry_proto
+  end
+
+  subgraph Tallier["Tallier (Ledger, Inventory & BOM)"]
+    tallier_core["tallier-core"]
+    tallier_bom["tallier-bom"] --> tallier_core
+  end
 ```
 
 ### Isolation Guarantees
 
-- `cordon`, `weir`, `telepane`, and `workgraph` have **zero** dependencies on each other or on `waybook`.
+- `cordon`, `weir`, `telepane`, `workgraph`, `ferry`, and `tallier` have **zero** dependencies on each other or on `waybook`.
 - Core `waybook` crates (`waybook-spec`, `waybook-runtime`, `waybook-eval`, `waybook-store`, `waybook-cli`) interact with tools exclusively through the abstract `StepExecutor` trait and have **zero** dependency on `cordon`.
 - Only the optional `waybook-cordon` adapter crate bridges `waybook-runtime` onto `cordon-core`.
 
@@ -66,7 +76,7 @@ flowchart TB
 
 ## Security & Safety Invariants
 
-All 20 crates inherit workspace lints (`unsafe_code = "forbid"`, `missing_debug_implementations = "warn"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`) and permissive license enforcement via [`deny.toml`](../deny.toml).
+All 24 crates inherit workspace lints (`unsafe_code = "forbid"`, `missing_debug_implementations = "warn"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`) and permissive license enforcement via [`deny.toml`](../deny.toml).
 
 | Project | Core Security Invariants |
 | --- | --- |
@@ -75,6 +85,8 @@ All 20 crates inherit workspace lints (`unsafe_code = "forbid"`, `missing_debug_
 | **Weir** | Ephemeral-static `X25519 + HKDF-SHA256 + AES-256-GCM` challenge sealing (`weir-hpke-v1`, explicitly distinct from RFC 9180 wire format) with low-order point rejection, `Zeroize` key hygiene, and bounded `ChallengeReplayGuard`; `SplitPolicy` rejects `0.0.0.0/0`, non-canonical prefixes, overlapping allowed prefixes, special-use/reserved CIDRs, and tunnel-pool overlaps; `HelperCommand` / `HelperEvent` bounded (`4096` B) validated IPC with fixed lifecycle surface; `ManifestVerifier` enforces Ed25519 `.verify_strict()`, `key_id` binding, channel pinning, key revocation, future-skew bounds, anti-downgrade SemVer checks, and streaming SHA-256 verification. |
 | **Telepane** | Bounded length-prefixed control frames (`MAX_FRAME_BYTES = 64 KiB`); `SafeInputDispatcher` enforces `DesktopContextGuard` before every pointer/key/text event, caps concurrent held keys, rejects display mismatches, and retains un-released keys on partial disconnect errors for retry; `HostSession` blocks input prior to explicit consent (manual or constant-time `SessionPasscode` with lockout), enforces consent/keepalive timeouts, and suppresses clipboard echo loops; `IceServerConfig` zeroizes and redacts TURN credentials. |
 | **Workgraph** | Strict `workgraph://<kind>/<id>` URI validation rejecting path traversal, trailing dots, and Windows reserved device names; bidirectional `Document::from_markdown` / `render_markdown` with dynamic code-fence sizing and link-injection escaping; atomic `Document::apply_patch` with optimistic revision concurrency and checked overflow; `WorkspaceGraph` backlink index across documents and validated `InteractiveCard` payloads. |
+| **Ferry** | LocalSend v2 camelCase protocol validation; strict filename hygiene rejecting path traversal, control characters, trailing dots, and Windows reserved names; non-clobbering atomic file commits; salted constant-time `PinVerifier` (`Zeroize` + `ZeroizeOnDrop`) with brute-force lockout; TOFU peer fingerprint pinning; consent-first single-use upload tokens and streaming SHA-256 verification. |
+| **Tallier** | Checked fixed-point integer accounting and inventory math (zero floating-point calculations); strict per-unit zero-sum conservation invariant across money and physical stock bins; non-negative bin guards; immutable SHA-256 hash-chained journal (`tallier-ledger-v1`) with reversing-entry corrections; cycle-checked multi-level BOM explosion, MRP-lite shortage planning, and hardware serial-number lineage. |
 
 ---
 
@@ -89,5 +101,7 @@ Trestle `v0.1.0` intentionally ships **pure-Rust, zero-`unsafe`, cross-platform 
 | **Weir** | `weir-hpke`, `weir-policy`, `weir-helper-proto`, `weir-manifest` | OS-specific TUN/routing leaf crates (Windows Wintun/IPHelper, macOS `utun`/NetworkExtension, Linux `netlink`) and privileged helper daemon |
 | **Telepane** | `telepane-proto`, `telepane-capture` (traits + `SyntheticCapturer`), `telepane-input` (traits + `SafeInputDispatcher` with multi-touch & Android system actions), `telepane-rtc` (traits + `InMemoryLoopbackChannel`), `telepane-ws` (async TCP/WebSocket `DataChannelTransport` & signaling), `telepane-session` (`HostSession` + `ControllerSession`) | Native OS capture (DXGI/WGC, ScreenCaptureKit, PipeWire, Android MediaProjection), OS input injectors (Win32 `SendInput`/desktop switch, CGEvent, Android AccessibilityService), live WebRTC peer transport, GPU viewer |
 | **Workgraph** | `workgraph-schema` (URIs, bidirectional Markdown/Block docs, interactive cards, in-memory `WorkspaceGraph`) | Persistent graph/document sync backends and CRDT/realtime collaboration adapters |
+| **Ferry** | `ferry-proto` (LocalSend v2 wire types, filename/PIN/TOFU guards, consent session state machine), `ferry-lan` (UDP discovery, peer registry, streaming HTTP/1.1 transfer server & client) | Optional `rustls` + `rcgen` self-signed TLS wrapper crate for HTTPS LocalSend v2 interoperability; WebRTC DataChannel P2P fallback adapter for browser PWAs |
+| **Tallier** | `tallier-core` (fixed-point double-entry ledger, project P&L, SHA-256 journal chain, `SerialRegistry`), `tallier-bom` (multi-level BOM, KiCad/EDA CSV parser, MRP-lite shortage planner, `WorkOrder`) | Persistent WAL/SQLite ledger backend; accountant export templates (Excel/CSV voucher bundles) |
 
 Any future OS FFI leaf crate requiring `unsafe` will remain strictly isolated per [`AGENTS.md`](../AGENTS.md) Article IV.2 with narrow safe wrappers and `// SAFETY:` proofs on every block.

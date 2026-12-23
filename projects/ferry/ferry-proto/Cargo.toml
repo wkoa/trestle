@@ -1,0 +1,28 @@
+[package]
+name = "ferry-proto"
+description = "Clean-room LocalSend v2 compatible LAN drop protocol types, safe filename validation, PIN/TOFU guards, and consent-first receive state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ferry-proto"
+readme = "../README.md"
+authors.workspace = true
+keywords = ["localsend", "lan", "file-transfer", "protocol", "zero-trust"]
+categories = ["network-programming", "encoding"]
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
