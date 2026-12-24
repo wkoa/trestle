@@ -37,3 +37,13 @@ Projects, immutable deliverables and email use `project`, `artifact` and
 `mail` URI segments. Existing segments, including chat `message`, are
 unchanged. Clients matching `EntityKind` exhaustively must handle these
 three new variants before adopting this revision.
+
+The optional `provenance::Pointer` wrapper retains origin scope, revision,
+and deletion metadata without changing existing entity URIs. Reads require an
+authenticated scope and a host that checks object access independently; a
+legacy pointer requires trusted containing scope. The wrapper does not grant
+permission. Stale, deleted and unauthorized pointers return no content.
+
+`intent::IntentDraft` distinguishes note, reminder, check and delegation
+candidates with unresolved fields. It is a read-only interpretation, not
+consent or an executable tool call.

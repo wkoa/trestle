@@ -43,6 +43,8 @@ pub enum EntityKind {
     Artifact,
     /// A message stored in a mailbox, distinct from a chat message.
     Mail,
+    /// A private captured note, not a chat message.
+    Note,
 }
 
 impl EntityKind {
@@ -62,6 +64,7 @@ impl EntityKind {
             Self::Project => "project",
             Self::Artifact => "artifact",
             Self::Mail => "mail",
+            Self::Note => "note",
         }
     }
 }
@@ -90,6 +93,7 @@ impl FromStr for EntityKind {
             "project" => Ok(Self::Project),
             "artifact" => Ok(Self::Artifact),
             "mail" => Ok(Self::Mail),
+            "note" => Ok(Self::Note),
             other => Err(SchemaError::UnknownEntityKind(other.to_string())),
         }
     }
@@ -227,7 +231,7 @@ mod compatibility {
     ) -> Result<(), Box<dyn std::error::Error>> {
         for name in [
             "message", "thread", "document", "block", "task", "sop", "sop_run", "approval",
-            "endpoint", "card", "mail", "project", "artifact",
+            "endpoint", "card", "mail", "project", "artifact", "note",
         ] {
             let uri = format!("workgraph://{name}/item-1");
             let value = EntityRef::parse_uri(&uri)?;
