@@ -25,6 +25,8 @@ members = [
     "projects/ferry/ferry-lan",
     "projects/tallier/tallier-core",
     "projects/tallier/tallier-bom",
+    "projects/agent-runtime/agent-core",
+    "projects/agent-runtime/agent-cli",
 ]
 
 [workspace.package]
@@ -68,6 +70,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Internal workspace crates (strictly acyclic DAG)
+agent-runtime-core = { path = "projects/agent-runtime/agent-core", version = "0.1.0" }
 cordon-core = { path = "projects/cordon/cordon-core", version = "0.1.0" }
 waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
 waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
