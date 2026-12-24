@@ -32,6 +32,8 @@
 //! assert_eq!(report.findings[0].target, "net.legacy_probe");
 //! ```
 
+pub mod improvement;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
