@@ -22,6 +22,7 @@ pub struct Invitation {
     listener: TcpListener,
     key: Zeroizing<[u8; 32]>,
     expires: Instant,
+    peers: Option<Vec<Ipv4Addr>>,
 }
 impl std::fmt::Debug for Invitation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,12 +34,29 @@ impl Invitation {
         if !ip.is_private() {
             return Err("local network required".into());
         }
+        Self::listen(ip, None)
+    }
+
+    /// Use a shared-space interface with explicit members from a trusted overlay.
+    /// Reject addresses outside the overlay even if they are on a private LAN.
+    pub fn bind_overlay(ip: Ipv4Addr, peers: Vec<Ipv4Addr>) -> Result<(Self, String)> {
+        if !channel::shared(ip)
+            || peers.is_empty()
+            || peers.iter().any(|p| !channel::shared(*p) || *p == ip)
+        {
+            return Err("invalid overlay membership".into());
+        }
+        Self::listen(ip, Some(peers))
+    }
+
+    fn listen(ip: Ipv4Addr, peers: Option<Vec<Ipv4Addr>>) -> Result<(Self, String)> {
         let listener = TcpListener::bind((ip, 0))?;
         listener.set_nonblocking(true)?;
         let (text, key) = channel::invitation(SocketAddrV4::new(ip, listener.local_addr()?.port()));
         Ok((
             Self {
                 listener,
+                peers,
                 key,
                 expires: Instant::now() + Duration::from_secs(120),
             },
@@ -85,7 +103,12 @@ pub fn host(
             return Err("expired".into());
         }
         match invite.listener.accept() {
-            Ok((socket, std::net::SocketAddr::V4(addr))) if addr.ip().is_private() => {
+            Ok((socket, std::net::SocketAddr::V4(addr)))
+                if invite
+                    .peers
+                    .as_ref()
+                    .map_or_else(|| addr.ip().is_private(), |peers| peers.contains(addr.ip())) =>
+            {
                 break (socket, *addr.ip())
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -179,10 +202,22 @@ pub fn controller(
     text: &str,
     exchange: bool,
     stop: &AtomicBool,
+    input: impl FnMut() -> Vec<Msg>,
+    frame: impl FnMut(Vec<u8>),
+) -> Result<()> {
+    controller_with_peers(text, exchange, stop, input, frame, &[])
+}
+
+/// Additionally permit authenticated overlay peers with shared-space addresses.
+pub fn controller_with_peers(
+    text: &str,
+    exchange: bool,
+    stop: &AtomicBool,
     mut input: impl FnMut() -> Vec<Msg>,
     mut frame: impl FnMut(Vec<u8>),
+    peers: &[Ipv4Addr],
 ) -> Result<()> {
-    let (addr, key) = channel::parse(text)?;
+    let (addr, key) = channel::parse(text, peers)?;
     let socket = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5))?;
     let mut link = Channel::open(socket, &key, true)?;
     drop(key);

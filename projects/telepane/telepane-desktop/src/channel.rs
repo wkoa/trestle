@@ -23,7 +23,14 @@ pub(crate) fn invitation(addr: SocketAddrV4) -> (String, Zeroizing<[u8; 32]>) {
     )
 }
 
-pub(crate) fn parse(text: &str) -> Result<(SocketAddrV4, Zeroizing<[u8; 32]>)> {
+pub(crate) fn shared(ip: std::net::Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64..=127, _, _])
+}
+
+pub(crate) fn parse(
+    text: &str,
+    peers: &[std::net::Ipv4Addr],
+) -> Result<(SocketAddrV4, Zeroizing<[u8; 32]>)> {
     if text.len() > 96 {
         return Err("invalid invite".into());
     }
@@ -32,7 +39,8 @@ pub(crate) fn parse(text: &str) -> Result<(SocketAddrV4, Zeroizing<[u8; 32]>)> {
         .and_then(|s| s.split_once('/'))
         .ok_or("invalid invite")?;
     let addr: SocketAddrV4 = addr.parse()?;
-    if !addr.ip().is_private() || addr.port() < 1024 {
+    let permitted = addr.ip().is_private() || (shared(*addr.ip()) && peers.contains(addr.ip()));
+    if !permitted || addr.port() < 1024 {
         return Err("local network required".into());
     }
     let mut secret = Zeroizing::new([0; 32]);
@@ -163,9 +171,21 @@ mod tests {
     fn invitation_scope() {
         let addr = SocketAddrV4::new(std::net::Ipv4Addr::from(0xac10_0001), 49152);
         let (text, key) = invitation(addr);
-        let (peer, secret) = parse(&text).unwrap();
+        let (peer, secret) = parse(&text, &[]).unwrap();
         assert_eq!(addr, peer);
         assert!(key == secret);
-        assert!(parse(&text.replace(&addr.ip().to_string(), "203.0.113.1")).is_err());
+        assert!(parse(&text.replace(&addr.ip().to_string(), "203.0.113.1"), &[]).is_err());
+    }
+
+    #[test]
+    fn shared_addresses_require_explicit_overlay_membership() {
+        use std::net::Ipv4Addr;
+        let allowed = Ipv4Addr::new(100, 64, 0, 1);
+        for ip in [allowed, Ipv4Addr::new(100, 128, 0, 1), Ipv4Addr::LOCALHOST] {
+            let (text, _) = invitation(SocketAddrV4::new(ip, 49152));
+            assert!(parse(&text, &[]).is_err());
+            assert_eq!(parse(&text, &[allowed]).is_ok(), ip == allowed);
+            assert_eq!(parse(&text, &[ip]).is_ok(), ip == allowed);
+        }
     }
 }
