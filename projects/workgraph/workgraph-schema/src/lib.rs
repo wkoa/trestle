@@ -67,6 +67,7 @@ pub mod error;
 pub mod graph;
 pub mod intent;
 pub mod provenance;
+pub mod revocation_graph;
 
 pub use card::{ActionStyle, CardAction, CardPayload, InteractiveCard, VALID_RISK_TIERS};
 pub use document::{Block, BlockKind, CalloutTone, Document, DocumentPatch, PatchOp};
