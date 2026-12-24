@@ -173,6 +173,27 @@ impl WorkOrder {
             delta: self.target_qty,
         });
 
+        // Validate serials before posting the irreversible inventory movement.
+        // Keep both registries untouched on duplicate IDs or a rejected entry.
+        let mut candidate = serials.clone();
+        for sn in &produced_serials {
+            candidate.register(
+                sn.clone(),
+                self.product_sku.clone(),
+                self.hw_revision.clone(),
+                self.bom_version.clone(),
+                timestamp,
+            )?;
+            candidate.transition(
+                sn,
+                SerialStatus::InStock {
+                    location: finished_location.to_string(),
+                },
+                format!("completed via work order {}", self.code),
+                timestamp,
+            )?;
+        }
+
         let entry = ledger.post_entry(
             JournalDraft {
                 reference_uri: Some(format!("workgraph://task/{}", self.code)),
@@ -186,24 +207,7 @@ impl WorkOrder {
             timestamp,
         )?;
 
-        for sn in &produced_serials {
-            serials.register(
-                sn.clone(),
-                self.product_sku.clone(),
-                self.hw_revision.clone(),
-                self.bom_version.clone(),
-                timestamp,
-            )?;
-            serials.transition(
-                sn,
-                SerialStatus::InStock {
-                    location: finished_location.to_string(),
-                },
-                format!("completed via work order {}", self.code),
-                timestamp,
-            )?;
-        }
-
+        *serials = candidate;
         self.produced_serials = produced_serials;
         self.status = WorkOrderStatus::Completed;
         Ok(entry.id)

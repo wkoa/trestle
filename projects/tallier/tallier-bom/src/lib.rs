@@ -363,6 +363,23 @@ U1,MCU-F405,1,0
         assert_eq!(ledger.balance_of("bin:raw:MCU-F405").unwrap(), 3);
         assert_eq!(ledger.balance_of("bin:wip:MCU-F405").unwrap(), 2);
 
+        let before = ledger.archive();
+        let duplicate = wo.complete_production(
+            &mut ledger,
+            &mut serials,
+            |s| format!("bin:wip:{s}"),
+            |s| format!("bin:consumed:{s}"),
+            "bin:mfg-out:EDGE-BOX",
+            "bin:finished:EDGE-BOX",
+            "shelf-a1",
+            vec!["SN-EDGE-0001".into(), "SN-EDGE-0001".into()],
+            now,
+        );
+        assert!(duplicate.is_err());
+        assert_eq!(ledger.archive(), before);
+        assert_eq!(serials.records().count(), 0);
+        assert_eq!(wo.status, WorkOrderStatus::MaterialAllocated);
+
         wo.complete_production(
             &mut ledger,
             &mut serials,
