@@ -64,6 +64,7 @@ pub mod card;
 pub mod document;
 pub mod entity;
 pub mod error;
+pub mod goal_chain;
 pub mod graph;
 pub mod intent;
 pub mod provenance;
