@@ -34,6 +34,7 @@
 
 pub mod improvement;
 pub mod labels;
+pub mod obligations;
 pub mod progress;
 
 use std::collections::{BTreeMap, BTreeSet};
