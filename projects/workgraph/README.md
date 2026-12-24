@@ -30,3 +30,10 @@ cargo test -p workgraph-schema
 # Verify rustdoc and doctests
 RUSTDOCFLAGS="-D warnings" cargo doc -p workgraph-schema --no-deps
 ```
+
+## Entity compatibility
+
+Projects, immutable deliverables and email use `project`, `artifact` and
+`mail` URI segments. Existing segments, including chat `message`, are
+unchanged. Clients matching `EntityKind` exhaustively must handle these
+three new variants before adopting this revision.

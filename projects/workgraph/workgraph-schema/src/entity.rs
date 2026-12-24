@@ -37,6 +37,12 @@ pub enum EntityKind {
     Endpoint,
     /// Interactive workspace / IM collaboration card.
     Card,
+    /// A project containing delegations and linked materials.
+    Project,
+    /// A versioned candidate deliverable.
+    Artifact,
+    /// A message stored in a mailbox, distinct from a chat message.
+    Mail,
 }
 
 impl EntityKind {
@@ -53,6 +59,9 @@ impl EntityKind {
             Self::Approval => "approval",
             Self::Endpoint => "endpoint",
             Self::Card => "card",
+            Self::Project => "project",
+            Self::Artifact => "artifact",
+            Self::Mail => "mail",
         }
     }
 }
@@ -78,6 +87,9 @@ impl FromStr for EntityKind {
             "approval" => Ok(Self::Approval),
             "endpoint" => Ok(Self::Endpoint),
             "card" => Ok(Self::Card),
+            "project" => Ok(Self::Project),
+            "artifact" => Ok(Self::Artifact),
+            "mail" => Ok(Self::Mail),
             other => Err(SchemaError::UnknownEntityKind(other.to_string())),
         }
     }
@@ -204,4 +216,27 @@ fn is_windows_reserved_name(id: &str) -> bool {
             | "lpt8"
             | "lpt9"
     )
+}
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+
+    #[test]
+    fn canonical_references_round_trip_across_json_and_uri(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for name in [
+            "message", "thread", "document", "block", "task", "sop", "sop_run", "approval",
+            "endpoint", "card", "mail", "project", "artifact",
+        ] {
+            let uri = format!("workgraph://{name}/item-1");
+            let value = EntityRef::parse_uri(&uri)?;
+            assert_eq!(value.to_uri(), uri);
+            let wire = serde_json::to_value(&value)?;
+            assert_eq!(wire["kind"], name);
+            assert_eq!(serde_json::from_value::<EntityRef>(wire)?, value);
+            assert!(EntityRef::parse_uri(&format!("workgraph://{name}/../item")).is_err());
+        }
+        Ok(())
+    }
 }
