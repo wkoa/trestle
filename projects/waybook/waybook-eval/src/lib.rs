@@ -33,6 +33,7 @@
 //! ```
 
 pub mod improvement;
+pub mod labels;
 
 use std::collections::{BTreeMap, BTreeSet};
 
