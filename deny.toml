@@ -33,3 +33,9 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+# Only the reviewed JPEG encoder version may include the IJG transform.
+[[licenses.exceptions]]
+name = "jpeg-encoder"
+version = "=0.6.1"
+allow = ["IJG"]

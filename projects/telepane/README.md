@@ -1,8 +1,23 @@
 # Telepane
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust protocol framing, touch/system-action messages, JSON signaling envelopes & compact binary `EncodedVideoFrame` wire framing (`telepane-proto`), screen-capture traits + validated `VideoFrame`/`SyntheticCapturer` (`telepane-capture`), desktop-guarded input dispatcher with key-cap, multi-touch pointer cap & partial-failure recovery (`telepane-input`), zeroized ICE config + `InMemoryLoopbackChannel` transport (`telepane-rtc`), async TCP/WebSocket `WsDataChannel` + signaling/video helpers (`telepane-ws`), and consent-first `HostSession`/`ControllerSession` state machines with salted constant-time `PasswordOrManual` verification (`telepane-session`) are implemented and tested. Native OS screen capture, OS/Android input injection backends, live WebRTC peer-connection adapters, and GPU viewer adapters are planned as separate leaf crates.
+> **Status**: Alpha (`v0.1.0`) — Pure-Rust protocol framing, touch/system-action messages, JSON signaling envelopes & compact binary `EncodedVideoFrame` wire framing (`telepane-proto`), screen-capture traits + validated `VideoFrame`/`SyntheticCapturer` (`telepane-capture`), desktop-guarded input dispatcher with key-cap, multi-touch pointer cap & partial-failure recovery (`telepane-input`), zeroized ICE config + `InMemoryLoopbackChannel` transport (`telepane-rtc`), async TCP/WebSocket `WsDataChannel` + signaling/video helpers (`telepane-ws`), and consent-first `HostSession`/`ControllerSession` state machines with salted constant-time `PasswordOrManual` verification (`telepane-session`) are implemented and tested. The experimental desktop adapter provides consent-gated private-network sessions, primary-display frame encoding and keyboard and mouse input on macOS and Windows. Android injection, live WebRTC and GPU viewer adapters are not included.
 
 A clean-room, permissively dual-licensed (`MIT OR Apache-2.0`) Rust core for lightweight attended remote assistance across desktops and touch-first Android conference panels, built around WebRTC/WebSocket DataChannels and native GPU windowing.
+
+## Attended desktop adapter
+
+`telepane-desktop` is an experimental leaf crate for Windows and macOS. Call `Invitation::bind` on a private interface and share the single-use secret privately. Never log an invitation. Run `host` on a dedicated thread and show the authenticated connection request to the person at the computer. Require explicit local approval. Keep a visible stop control and set the cancellation flag if the UI disconnects. The `controller` accepts only foreground keyboard and pointer events supplied by the viewing UI. Network access and OS screen sharing and accessibility permissions are required.
+
+Transport uses the snow Noise NNpsk0 suite and a fresh random 32-byte invitation key. Invitations expire after two minutes. Active sessions are limited to one hour. The protocol supports primary-display JPEG frames only, with no relay, unattended access or remote shell. Callers must verify the recipient of the invitation independently. The host application supplies its OS permission probe and capture function. The adapter checks permission before each injection and frame. Review platform permissions and test on both real desktops before distribution.
+
+### JPEG attribution
+
+This software is based in part on the work of the Independent JPEG Group.
+See the [jpeg-encoder 0.6.1 notices and license texts](telepane-desktop/THIRD_PARTY_NOTICES.txt).
+
+## Keyboard interoperability
+
+The `telepane_input::keyboard` module negotiates Control and Command mapping after peer discovery. It preserves left and right modifiers and separates physical shortcuts from composed text. Session adapters supply the negotiated conventions and route events through the guarded dispatcher. The native adapter maps USB keyboard positions to the receiving system.
 
 ## Design Principles
 

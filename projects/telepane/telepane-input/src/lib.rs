@@ -52,6 +52,8 @@
 //! # }
 //! ```
 
+pub mod keyboard;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
