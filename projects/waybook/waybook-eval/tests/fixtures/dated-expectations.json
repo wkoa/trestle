@@ -1,0 +1,376 @@
+{
+  "population": "synthetic_fixture_only",
+  "as_of": "2030-01-01T12:00:00Z",
+  "cases": [
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-on-time"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T12:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-on-time"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-a",
+              "revision": 1
+            },
+            "id": "fixture-a",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T12:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T11:00:00Z",
+            "latest": "2030-01-01T11:00:00Z"
+          },
+          "claim": {
+            "kind": "completion"
+          }
+        }
+      ],
+      "expected_state": "on_time"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-no-evidence"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T12:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [],
+      "expected_state": "due_missing_evidence"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-future"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T13:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [],
+      "expected_state": "not_due"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-unresolved"
+        },
+        "deadline": {
+          "kind": "unresolved"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [],
+      "expected_state": "unresolved_deadline"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-conflict"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T12:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-conflict"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-a",
+              "revision": 1
+            },
+            "id": "fixture-e1",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T12:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T10:00:00Z",
+            "latest": "2030-01-01T10:00:00Z"
+          },
+          "claim": {
+            "kind": "completion"
+          }
+        },
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-conflict"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-b",
+              "revision": 1
+            },
+            "id": "fixture-e2",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T12:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T11:00:00Z",
+            "latest": "2030-01-01T11:00:00Z"
+          },
+          "claim": {
+            "kind": "incomplete"
+          }
+        }
+      ],
+      "expected_state": "conflict"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-later-ingestion"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T12:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-later-ingestion"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-a",
+              "revision": 1
+            },
+            "id": "fixture-f",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T13:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T11:00:00Z",
+            "latest": "2030-01-01T11:00:00Z"
+          },
+          "claim": {
+            "kind": "completion"
+          }
+        }
+      ],
+      "expected_state": "due_missing_evidence"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-pending"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T12:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-pending"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-a",
+              "revision": 1
+            },
+            "id": "fixture-p",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T12:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T11:00:00Z",
+            "latest": "2030-01-01T11:00:00Z"
+          },
+          "claim": {
+            "kind": "pending_verification"
+          }
+        }
+      ],
+      "expected_state": "pending_verification"
+    },
+    {
+      "expectation": {
+        "scope": {
+          "workspace": "synthetic-fixture-workspace",
+          "contract_id": "synthetic-fixture-contract",
+          "contract_revision": 1,
+          "obligation_id": "fixture-late"
+        },
+        "deadline": {
+          "kind": "at",
+          "rfc3339": "2030-01-01T10:00:00Z"
+        },
+        "evidence_type": "fixture-reviewed-report",
+        "allowed_sources": [
+          {
+            "id": "fixture-source-a",
+            "revision": 1
+          },
+          {
+            "id": "fixture-source-b",
+            "revision": 1
+          }
+        ]
+      },
+      "events": [
+        {
+          "scope": {
+            "workspace": "synthetic-fixture-workspace",
+            "contract_id": "synthetic-fixture-contract",
+            "contract_revision": 1,
+            "obligation_id": "fixture-late"
+          },
+          "record": {
+            "source": {
+              "id": "fixture-source-a",
+              "revision": 1
+            },
+            "id": "fixture-late-c",
+            "revision": 1
+          },
+          "evidence_type": "fixture-reviewed-report",
+          "recorded_at": "2030-01-01T12:00:00Z",
+          "occurred": {
+            "earliest": "2030-01-01T11:00:00Z",
+            "latest": "2030-01-01T11:00:00Z"
+          },
+          "claim": {
+            "kind": "completion"
+          }
+        }
+      ],
+      "expected_state": "late_completion"
+    }
+  ]
+}
