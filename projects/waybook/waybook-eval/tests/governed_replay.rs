@@ -12,7 +12,10 @@ struct Fixture {
     observations: Vec<RunObservation>,
 }
 fn fixture() -> serde_json::Result<Fixture> {
-    serde_json::from_str(include_str!("../examples/fixtures/replay-fixture.json"))
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/fixtures/replay-fixture.json"
+    )))
 }
 fn run(f: &Fixture, current: &FrozenContract) -> Preview {
     preview(&f.contract, current, &f.edit, &f.available, &f.observations)

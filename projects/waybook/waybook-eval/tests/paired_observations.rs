@@ -8,7 +8,10 @@ struct Pair {
     after: DeliveryObservation,
 }
 fn baseline() -> serde_json::Result<Pair> {
-    serde_json::from_str(include_str!("../examples/fixtures/paired-fixture.json"))
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/fixtures/paired-fixture.json"
+    )))
 }
 fn from_fixture(
     f: impl FnOnce(&mut DeliveryObservation, &mut DeliveryObservation),
