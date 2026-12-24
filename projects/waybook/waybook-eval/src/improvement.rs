@@ -175,3 +175,106 @@ mod tests {
         assert!(!result.reviewable());
     }
 }
+
+/// Count only the first human verdict on a distinct piece of new work.
+/// Replays, revisions and cancellations do not create extra observations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstReviews {
+    pub accepted: u32,
+    pub returned: u32,
+}
+
+impl FirstReviews {
+    pub fn count(self) -> u64 {
+        u64::from(self.accepted) + u64::from(self.returned)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    /// No conclusion until both windows contain enough evidence.
+    Collecting,
+    /// No observed increase. This does not imply causal improvement.
+    NoIncrease,
+    /// Require human review before proceeding.
+    ReviewRegression,
+}
+
+/// Compare live return proportions without rounding. This warning is not a
+/// statistical test and does not grant permission to roll back a version.
+pub fn observe_returns(
+    previous: FirstReviews,
+    current: FirstReviews,
+    min_per_version: std::num::NonZeroU32,
+) -> Observation {
+    let min = u64::from(min_per_version.get());
+    if previous.count() < min || current.count() < min {
+        return Observation::Collecting;
+    }
+    let lhs = u128::from(current.returned) * u128::from(previous.count());
+    let rhs = u128::from(previous.returned) * u128::from(current.count());
+    if lhs > rhs {
+        Observation::ReviewRegression
+    } else {
+        Observation::NoIncrease
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+    #[test]
+    fn compare_first_reviews_with_unequal_denominators() {
+        let min = NonZeroU32::MIN.saturating_add(2);
+        let base = FirstReviews {
+            accepted: 3,
+            returned: 1,
+        };
+        assert_eq!(
+            observe_returns(
+                base,
+                FirstReviews {
+                    accepted: 0,
+                    returned: 2
+                },
+                min
+            ),
+            Observation::Collecting
+        );
+        assert_eq!(
+            observe_returns(
+                base,
+                FirstReviews {
+                    accepted: 6,
+                    returned: 2
+                },
+                min
+            ),
+            Observation::NoIncrease
+        );
+        assert_eq!(
+            observe_returns(
+                base,
+                FirstReviews {
+                    accepted: 5,
+                    returned: 2
+                },
+                min
+            ),
+            Observation::ReviewRegression
+        );
+        assert_eq!(
+            observe_returns(
+                base,
+                FirstReviews {
+                    accepted: u32::MAX,
+                    returned: u32::MAX
+                },
+                min
+            ),
+            Observation::ReviewRegression
+        );
+    }
+}
