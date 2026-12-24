@@ -27,3 +27,20 @@ cargo run -p tallier-bom --example opc_hardware_flow
 # Run all Tallier ledger, BOM, MRP, and work-order tests
 cargo test -p tallier-core -p tallier-bom
 ```
+
+## Recovery and read-only estimates
+
+`ProductionArchive::capture` produces a versioned export (v1) of the chart,
+ordered journal, items, assemblies, serial histories and work orders.
+Serialize it with Serde. Use `ProductionArchive::restore` on a candidate
+and install the returned state only after success. The importer checks the
+archive checksum and journal links, replays balanced postings with their
+original IDs, rebuilds reversal indices, and rejects unresolved or cyclic
+assemblies, nesting over 64 levels and inconsistent serial lineage.
+A checksum detects corruption. The host must authenticate sources and guard
+against stale backups.
+
+Use `assess_inventory` with a host-supplied read-only view of available
+quantities. A missing inventory row fails, a missing price on a short line
+returns no monetary total, and an explicitly free item costs zero.
+`plan_material_shortages` retains its original ledger and catalog interface.

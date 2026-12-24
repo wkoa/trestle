@@ -2,14 +2,17 @@
 //! cost rollup, KiCad/EDA CSV importer, MRP-lite shortage planning, and
 //! lightweight manufacturing work orders backed by [`tallier_core::Ledger`].
 
+mod archive;
 mod bom;
+pub use archive::{ProductionArchive, RestoredProduction};
 mod work_order;
 
 use tallier_core::TallierError;
 use thiserror::Error;
 
 pub use bom::{
-    parse_bom_csv, plan_material_shortages, BomLine, BomSpec, ShortageLine, ShortageReport, Sku,
+    assess_inventory, parse_bom_csv, plan_material_shortages, BomLine, BomSpec,
+    InventoryAssessment, InventoryItem, InventoryLine, ShortageLine, ShortageReport, Sku,
     SkuCatalog,
 };
 pub use work_order::{WorkOrder, WorkOrderStatus};
@@ -102,6 +105,56 @@ U1,MCU-F405,1,0
         .unwrap();
 
         (cat, usd)
+    }
+
+    #[test]
+    fn inventory_view_preserves_price_uncertainty_and_reserves_primary_parts() {
+        let (mut cat, usd) = sample_catalog();
+        let row = |qty, price| InventoryItem {
+            available_qty: qty,
+            unit_price_minor: price,
+            currency: usd.clone(),
+        };
+        let assess = |cost| {
+            assess_inventory(&cat, "EDGE-BOX", 2, &usd, |code| {
+                Some(row(if code.starts_with("CASE") { 0 } else { 100 }, cost))
+            })
+            .unwrap()
+        };
+        let missing = assess(None);
+        assert_eq!(missing.total_minor, None);
+        assert_eq!(missing.shortfall_count, 1);
+        assert_eq!(assess(Some(0)).total_minor, Some(0));
+        assert_eq!(assess(Some(1200)).total_minor, Some(2400));
+        assert!(assess_inventory(&cat, "EDGE-BOX", 2, &usd, |_| None).is_err());
+        assert!(assess_inventory(&cat, "EDGE-BOX", 2, &usd, |_| Some(row(-1, None))).is_err());
+        assert!(
+            assess_inventory(&cat, "EDGE-BOX", 2, &usd, |_| Some(row(0, Some(i64::MAX)))).is_err()
+        );
+        let mut main = cat.sku("MCU-F405").unwrap().clone();
+        main.alternates = vec!["CASE-ALU".to_string()];
+        cat.insert_sku(main).unwrap();
+        let result = assess_inventory(&cat, "EDGE-BOX", 2, &usd, |code| {
+            Some(row(
+                match code {
+                    "MCU-F405" => 0,
+                    "CASE-ALU" => 3,
+                    _ => 50,
+                },
+                Some(100),
+            ))
+        })
+        .unwrap();
+        assert_eq!(result.total_minor, Some(100));
+        assert_eq!(
+            result
+                .lines
+                .iter()
+                .find(|l| l.sku == "MCU-F405")
+                .unwrap()
+                .alternate_covered_qty,
+            1
+        );
     }
 
     #[test]
@@ -328,5 +381,35 @@ U1,MCU-F405,1,0
         assert_eq!(ledger.balance_of("bin:finished:EDGE-BOX").unwrap(), 2);
         assert_eq!(serials.list_by_sku("EDGE-BOX").len(), 2);
         assert!(ledger.verify_chain());
+
+        let archive = ProductionArchive::capture(&ledger, &cat, &serials, [&wo]).unwrap();
+        let bytes = serde_json::to_vec(&archive).unwrap();
+        let decoded: ProductionArchive = serde_json::from_slice(&bytes).unwrap();
+        let recovered = decoded.restore().unwrap();
+        assert_eq!(recovered.ledger.entries(), ledger.entries());
+        assert_eq!(
+            recovered
+                .ledger
+                .balance_of("bin:finished:EDGE-BOX")
+                .unwrap(),
+            2
+        );
+        assert_eq!(recovered.work_orders.get(&wo.code), Some(&wo));
+        assert_eq!(
+            recovered.serials.get("SN-EDGE-0002"),
+            serials.get("SN-EDGE-0002")
+        );
+        assert_eq!(
+            ProductionArchive::capture(
+                &recovered.ledger,
+                &recovered.catalog,
+                &recovered.serials,
+                recovered.work_orders.values()
+            )
+            .unwrap(),
+            archive
+        );
+        wo.produced_serials[1] = wo.produced_serials[0].clone();
+        assert!(ProductionArchive::capture(&ledger, &cat, &serials, [&wo]).is_err());
     }
 }

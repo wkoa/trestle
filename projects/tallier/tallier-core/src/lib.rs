@@ -2,6 +2,10 @@
 //! accounting and physical inventory conservation, with SHA-256 hash-chained
 //! immutability, project P&L reporting, and hardware serial-number lineage.
 
+mod archive;
+
+pub use archive::LedgerArchive;
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -15,6 +19,8 @@ const LEDGER_HASH_DOMAIN: &str = "tallier-ledger-v1";
 /// Errors raised by Tallier ledger validation, balance checks, and serial tracking.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TallierError {
+    #[error("invalid archive: {0}")]
+    InvalidArchive(&'static str),
     #[error("invalid identifier '{0}'")]
     InvalidIdentifier(String),
     #[error("invalid unit code '{0}'")]
@@ -402,17 +408,52 @@ impl Ledger {
         reverses_entry_id: Option<Uuid>,
         timestamp: DateTime<Utc>,
     ) -> Result<JournalEntry, TallierError> {
-        if draft.postings.len() < 2 {
+        let next_balances = self.checked_balances(&draft.postings, draft.project_id.as_deref())?;
+
+        let seq = u64::try_from(self.entries.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(TallierError::ArithmeticOverflow)?;
+        let prev_hash = self
+            .entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        let mut entry = JournalEntry {
+            seq,
+            id: Uuid::new_v4(),
+            timestamp,
+            reference_uri: draft.reference_uri,
+            memo: draft.memo,
+            project_id: draft.project_id,
+            reverses_entry_id,
+            postings: draft.postings,
+            prev_hash,
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = entry.compute_hash();
+        self.balances.extend(next_balances);
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    // Posting and recovery must enforce exactly the same unit and balance constraints.
+    fn checked_balances(
+        &self,
+        postings: &[Posting],
+        project_id: Option<&str>,
+    ) -> Result<Vec<(String, i64)>, TallierError> {
+        if postings.len() < 2 {
             return Err(TallierError::EmptyOrTrivialEntry);
         }
-        if let Some(proj) = &draft.project_id {
+        if let Some(proj) = project_id {
             validate_id(proj)?;
         }
 
         let mut unit_totals: BTreeMap<&UnitCode, i64> = BTreeMap::new();
         let mut staged_deltas: BTreeMap<&str, i64> = BTreeMap::new();
 
-        for posting in &draft.postings {
+        for posting in postings {
             if posting.delta == 0 {
                 return Err(TallierError::ZeroPosting(posting.account_id.clone()));
             }
@@ -461,34 +502,7 @@ impl Ledger {
             next_balances.push((account_id.to_string(), updated));
         }
 
-        let seq = u64::try_from(self.entries.len())
-            .unwrap_or(0)
-            .saturating_add(1);
-        let prev_hash = self
-            .entries
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| "0".repeat(64));
-
-        let mut entry = JournalEntry {
-            seq,
-            id: Uuid::new_v4(),
-            timestamp,
-            reference_uri: draft.reference_uri,
-            memo: draft.memo,
-            project_id: draft.project_id,
-            reverses_entry_id,
-            postings: draft.postings,
-            prev_hash,
-            entry_hash: String::new(),
-        };
-        entry.entry_hash = entry.compute_hash();
-
-        for (account_id, updated) in next_balances {
-            self.balances.insert(account_id, updated);
-        }
-        self.entries.push(entry.clone());
-        Ok(entry)
+        Ok(next_balances)
     }
 }
 
