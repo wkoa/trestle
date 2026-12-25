@@ -27,4 +27,4 @@ tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 telepane-input.workspace = true
-telepane-session = { path = "../telepane-session", version = "0.1.0" }
+telepane-session.workspace = true

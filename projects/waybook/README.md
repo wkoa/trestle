@@ -1,6 +1,6 @@
 # Waybook
 
-An independent, human-and-agent-shared **Executable Living SOP Engine** (`MIT OR Apache-2.0`, Maturity: **Alpha `v0.1.0`**).
+An independent, human-and-agent-shared **Executable Living SOP Engine** (`MIT OR Apache-2.0`, Maturity: **Stable `1.0.0 GA`**).
 
 ## Core Principles
 
@@ -22,7 +22,7 @@ An independent, human-and-agent-shared **Executable Living SOP Engine** (`MIT OR
 
 ### Implemented vs Planned
 
-- **Implemented in `v0.1.0`**: Strict SOP parser & static validator, hybrid async runtime with human-gate checkpointing and audit-metadata pass-through, atomic single-host filesystem store, drift analyzer & key-presence tool contract checker, golden-trace evaluator, Cordon adapter crate, and CLI.
+- **Implemented in `1.0.0 GA`**: Strict SOP parser & static validator, hybrid async runtime with human-gate checkpointing and audit-metadata pass-through, atomic single-host filesystem store, drift analyzer & key-presence tool contract checker, golden-trace evaluator, governed replay & dated-expectation reconciliation, Cordon adapter crate, and CLI.
 - **Planned / Host-Provided**: Live LLM provider adapters for `AgentReasoner` / `StepExecutor::run_agent`, distributed multi-host store backends (e.g. PostgreSQL / object store), interactive approval UI inbox, and full JSON Schema parameter validation beyond key-presence checks.
 
 ## SOP Document Format

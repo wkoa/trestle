@@ -1,6 +1,6 @@
 # Weir
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust device challenge-response cryptography, split-tunnel policy engine, least-privilege helper IPC contract, and Ed25519 release manifest verifier crates are implemented and tested; OS-specific TUN/privileged helper daemon adapters are planned as separate leaf crates.
+> **Status**: Stable (`1.0.0 GA`) — Pure-Rust device challenge-response cryptography, split-tunnel policy engine, least-privilege helper IPC contract, and Ed25519 release manifest verifier crates are implemented and tested; OS-specific TUN/privileged helper daemon adapters are planned as separate leaf crates.
 
 An independent, clean-room **Zero-Trust Split-Tunnel Networking** toolkit written in pure Rust (`MIT OR Apache-2.0`).
 

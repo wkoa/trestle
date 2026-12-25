@@ -4,6 +4,37 @@ All notable changes to the Trestle monorepo are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all crates adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-25
+
+First General Availability (GA) release of the Trestle monorepo across all **8 independent sub-projects** and **27 zero-`unsafe` workspace crates** (`MIT OR Apache-2.0`).
+
+### SemVer 1.0.0 Stability & Workspace Packaging
+- Promoted the entire workspace (`[workspace.package]` and all internal path dependencies) from `0.1.0` to `1.0.0`, committing to SemVer `1.x` backwards compatibility across public Rust APIs and canonical wire/serialization formats.
+- Renamed `agent-runtime-cli` to `trestle-agent-cli` to resolve a crates.io package name collision; updated `scripts/publish_crates.py` topological wave order (all 27 crates, placing `telepane-ws` after `telepane-session` to satisfy `dev-dependencies` during clean crates.io publishing).
+- Maintained strict clean-room & safety invariants across all 27 crates (`unsafe_code = "forbid"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"`, permissive `MIT OR Apache-2.0` licensing verified by `cargo-deny`).
+
+### Telepane (`telepane-proto`, `telepane-capture`, `telepane-input`, `telepane-rtc`, `telepane-ws`, `telepane-session`, `telepane-desktop`)
+- Added `telepane-desktop`: attended single-display remote assistance leaf crate for macOS and Windows using Noise `NNpsk0` one-use invitations (2-minute invitation expiry, 1-hour session cap, private-interface binding, primary-display JPEG encoding, and per-frame/per-injection OS permission probes).
+- Added `telepane-ws`: async TCP/WebSocket `WsDataChannel` transport implementing `DataChannelTransport` alongside bounded JSON `SignalingEnvelope` and binary `EncodedVideoFrame` helpers.
+- Added `telepane_input::keyboard` cross-platform Control/Command shortcut negotiation alongside multi-touch pointer caps and Android system-action support.
+
+### Agent Runtime (`agent-runtime-core`, `trestle-agent-cli`)
+- Added `agent-runtime-core`: transport-neutral contracts for bounded, cancellable draft-producing attempts (`Attempt`, `Capability`, `Request`, sticky `Cancellation`, deterministic `Lifecycle` event reducer with gap/duplicate/quarantine detection, `ReplayExecutor`, and bounded advisory local inference via `local::LocalProfile` and `local::LocalTicket`).
+- Added `trestle-agent-cli`: bounded JSON Lines subprocess adapter (`JsonlExecutor`) for host-configured absolute executable and root paths, empty default child environment, strict stdin (`256 KiB`) and stdout (`2 MiB`, `4096` records, `256 KiB`/record) caps, and direct-child kill/reap on timeout or cancellation.
+
+### Workgraph (`workgraph-schema`)
+- Added `project`, `artifact`, and `mail` entity URI kinds alongside scoped `provenance::Pointer` references and read-only, non-executing `intent::IntentDraft` candidates.
+- Added `revocation_graph` for projecting authenticated source revocations and dependent item availability without silent fallback.
+- Added `goal_chain` for explicit versioned owner goal-chain review.
+- Added `authority_log`: detached cryptographic anti-rollback log for verifying monotonic, tamper-evident authority state transitions.
+
+### Waybook (`waybook-spec`, `waybook-runtime`, `waybook-eval`, `waybook-store`, `waybook-cordon`, `waybook-cli`)
+- Extended `waybook-eval` with non-activating `governed_replay` and `paired_observations` previews, explicitly `dated_expectations` reconciliation from admitted evidence, frozen `obligations` reconciliation, evidence `progress` prerequisite & bounded-resource checks, paired `improvement` replay comparisons, and `labels` correction comparisons.
+
+### Ferry (`ferry-proto`, `ferry-lan`) & Tallier (`tallier-core`, `tallier-bom`)
+- Included `ferry-proto` and `ferry-lan` in the `1.0.0` GA workspace release (clean-room LocalSend v2 wire types, strict filename/PIN/TOFU guards, consent-first receiving, UDP discovery, and streaming HTTP/1.1 transfer).
+- Included `tallier-core` and `tallier-bom` in the `1.0.0` GA workspace release (checked fixed-point double-entry ledger, SHA-256 hash-chained journal, `SerialRegistry` staged before stock commits, versioned `ProductionArchive` capture/restore, read-only `assess_inventory`, multi-level BOM/CSV importer, MRP-lite shortage planner, and `WorkOrder`).
+
 ## [0.1.0] - 2026-12-23
 
 Initial public-ready Alpha release of all five clean-room Rust sub-projects (`19` workspace crates, `MIT OR Apache-2.0`, `unsafe_code = "forbid"`).

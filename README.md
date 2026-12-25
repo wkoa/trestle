@@ -8,29 +8,29 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 
 | Project | Path | Purpose | Status |
 | --- | --- | --- | --- |
-| **Cordon** | [`projects/cordon`](projects/cordon/README.md) | Unified Action Bus + MCP bridge + `L0–L3` risk-tiered zero-trust authorization + privilege-separated Ed25519 HITL consent + tamper-evident SHA-256 audit chain + Tauri 2 bridge | Alpha (`v0.1.0`) |
-| **Waybook** | [`projects/waybook`](projects/waybook/README.md) | Human-and-agent-shared executable Living SOP engine (`Markdown + YAML`), crash-safe suspend/resume checkpoints (`waybook-store`), execution trace drift detection & golden evaluation, optional Cordon adapter, and `waybook` CLI | Alpha (`v0.1.0`) |
-| **Weir** | [`projects/weir`](projects/weir/README.md) | Clean-room zero-trust split-tunnel routing policy, `weir-hpke-v1` X25519 device challenge-response authentication with replay protection, Ed25519 signed release manifest verifier, and least-privilege helper IPC contract | Alpha (`v0.1.0`) |
-| **Telepane** | [`projects/telepane`](projects/telepane/README.md) | Permissively licensed (`MIT OR Apache-2.0`) lightweight attended remote assistance core traits, bounded protocol framing, desktop-guarded input dispatcher, WebRTC DataChannel loopback, and consent-first Host/Controller session engine | Alpha (`v0.1.0`) |
-| **Workgraph** | [`projects/workgraph`](projects/workgraph/README.md) | Agent-Native workspace collaboration schema (`workgraph://<kind>/<id>` entity URIs, bidirectional Markdown/Block document patching with optimistic concurrency, interactive IM cards, and in-memory backlink graph) | Alpha (`v0.1.0`) |
-| **Ferry** | [`projects/ferry`](projects/ferry/README.md) | Clean-room LocalSend Protocol v2 compatible LAN drop core (UDP discovery, TOFU fingerprint pinning, constant-time PIN lockout, safe filename sanitization, consent-first streaming HTTP/1.1 transfer) | Alpha (`v0.1.0`) |
-| **Agent Runtime** | [`projects/agent-runtime`](projects/agent-runtime/README.md) | Cancellable attempts, event replay and bounded JSONL subprocesses | Experimental |
-| **Tallier** | [`projects/tallier`](projects/tallier/README.md) | Fixed-point double-entry ledger unifying cash/project P&L and physical inventory conservation, SHA-256 hash chain, hardware serial lineage, multi-level BOM/CSV importer, MRP-lite shortage planner, and light manufacturing work orders | Alpha (`v0.1.0`) |
+| **Cordon** | [`projects/cordon`](projects/cordon/README.md) | Unified Action Bus + MCP bridge + `L0–L3` risk-tiered zero-trust authorization + privilege-separated Ed25519 HITL consent + tamper-evident SHA-256 audit chain + Tauri 2 bridge | **1.0.0 GA** |
+| **Waybook** | [`projects/waybook`](projects/waybook/README.md) | Human-and-agent-shared executable Living SOP engine (`Markdown + YAML`), crash-safe suspend/resume checkpoints (`waybook-store`), execution trace drift detection, golden evaluation, governed replay & dated-expectation reconciliation (`waybook-eval`), optional Cordon adapter, and `waybook` CLI | **1.0.0 GA** |
+| **Weir** | [`projects/weir`](projects/weir/README.md) | Clean-room zero-trust split-tunnel routing policy, `weir-hpke-v1` X25519 device challenge-response authentication with replay protection, Ed25519 signed release manifest verifier, and least-privilege helper IPC contract | **1.0.0 GA** |
+| **Telepane** | [`projects/telepane`](projects/telepane/README.md) | Permissively licensed (`MIT OR Apache-2.0`) lightweight attended remote assistance: bounded protocol framing, capture/input/RTC traits, async WebSocket transport (`telepane-ws`), consent-first Host/Controller session engine, and attended macOS/Windows desktop adapter (`telepane-desktop`) with Noise `NNpsk0` one-use invitations | **1.0.0 GA** |
+| **Workgraph** | [`projects/workgraph`](projects/workgraph/README.md) | Agent-Native workspace collaboration schema (`workgraph://<kind>/<id>` entity URIs, bidirectional Markdown/Block document patching with optimistic concurrency, interactive IM cards, in-memory backlink graph, scoped provenance/intent, revocation & goal-chain projection, and `workgraph-schema::authority_log` detached cryptographic anti-rollback log) | **1.0.0 GA** |
+| **Ferry** | [`projects/ferry`](projects/ferry/README.md) | Clean-room LocalSend Protocol v2 compatible LAN drop core (UDP discovery, TOFU fingerprint pinning, constant-time PIN lockout, safe filename sanitization, consent-first streaming HTTP/1.1 transfer) | **1.0.0 GA** |
+| **Agent Runtime** | [`projects/agent-runtime`](projects/agent-runtime/README.md) | Isolated executor contracts (`agent-runtime-core`: attempt-scoped cancellable lifecycles, deterministic event replay, bounded local inference tickets) and optional bounded JSONL subprocess adapter (`trestle-agent-cli`) | **1.0.0 GA** |
+| **Tallier** | [`projects/tallier`](projects/tallier/README.md) | Fixed-point double-entry ledger unifying cash/project P&L and physical inventory conservation, SHA-256 hash chain, versioned `ProductionArchive` capture/restore, hardware serial lineage, multi-level BOM/CSV importer, MRP-lite shortage planner, and light manufacturing work orders | **1.0.0 GA** |
 
 ## Architecture & Dependency DAG
 
 ```text
 cordon    (zero internal deps — standalone action bus, MCP server & Tauri bridge)
 weir      (zero internal deps — standalone split-tunnel policy, HPKE auth, helper IPC & release verifier)
-telepane  (zero internal deps — standalone remote assistance protocol, capture/input/RTC traits & session engine)
-workgraph (zero internal deps — standalone Agent-Native workspace entity, document, card & graph schemas)
-ferry     (zero internal deps — standalone LocalSend v2 compatible LAN discovery & streaming drop engine)
-agent-runtime (isolated executor contracts and optional local JSONL transport)
+telepane      (zero internal deps — standalone remote assistance protocol, capture/input/RTC/WS traits, session engine & attended desktop adapter)
+workgraph     (zero internal deps — standalone Agent-Native workspace entity, document, card, graph, revocation, goal-chain & authority_log schemas)
+ferry         (zero internal deps — standalone LocalSend v2 compatible LAN discovery & streaming drop engine)
+agent-runtime (zero internal deps — standalone executor contracts in agent-runtime-core & optional JSONL subprocess adapter in trestle-agent-cli)
 tallier   (zero internal deps — standalone double-entry ledger, inventory conservation, BOM/MRP & work orders)
 waybook   (depends only on abstract StepExecutor; optional waybook-cordon adapter bridges to cordon-core)
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency diagram, security invariants, and an honest breakdown of `v0.1.0` pure-Rust core crates vs planned OS leaf crates.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency diagram, security invariants, and an honest breakdown of `1.0.0 GA` implemented crates vs planned OS/runtime leaf crates.
 
 ## Quick Start
 
@@ -40,7 +40,7 @@ python3 scripts/check_leaks.py
 python3 scripts/check_dag.py
 python3 scripts/check_public_readiness.py
 
-# Build, lint, test (unit + doc-tests), and check rustdoc across all 26 crates
+# Build, lint, test (unit + doc-tests), and check rustdoc across all 27 crates
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -65,7 +65,7 @@ cargo run -p tallier-bom --example opc_hardware_flow
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Monorepo DAG, threat invariants, and `v0.1.0` vs planned OS crate scope
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Monorepo DAG, threat invariants, and `1.0.0 GA` vs planned OS crate scope
 - [docs/TAURI-INTEGRATION.md](docs/TAURI-INTEGRATION.md) — Wiring `cordon-tauri-bridge` into a Tauri 2 desktop shell
 - [AGENTS.md](AGENTS.md) — Clean-room Agent Constitution and Go-Public Gate
 - [CHANGELOG.md](CHANGELOG.md) — Release history
@@ -73,6 +73,6 @@ cargo run -p tallier-bom --example opc_hardware_flow
 ## Licensing & Governance
 
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-- All 26 workspace crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
+- All 27 workspace crates forbid `unsafe` (`unsafe_code = "forbid"`) and forbid `.unwrap()` / `.expect()` / `panic!` in production code.
 - CI enforces [`deny.toml`](deny.toml) to prevent strong copyleft (`AGPL` / `GPL` / `LGPL`) contamination.
 - See [SECURITY.md](SECURITY.md) for Private Vulnerability Reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules.

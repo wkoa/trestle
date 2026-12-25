@@ -1,6 +1,6 @@
 # Workgraph
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust typed entity URIs (`workgraph://<kind>/<id>`), bidirectional dual-representation Markdown/Block documents with atomic optimistic-concurrency patching, validated Agent-Native interactive IM cards, and an in-memory `WorkspaceGraph` backlink index are implemented and tested.
+> **Status**: Stable (`1.0.0 GA`) — Pure-Rust typed entity URIs (`workgraph://<kind>/<id>`), bidirectional dual-representation Markdown/Block documents with atomic optimistic-concurrency patching, validated Agent-Native interactive IM cards, in-memory `WorkspaceGraph` backlink index, scoped provenance pointers, non-executing intent drafts, authenticated source revocation projection, versioned owner goal-chain review, and detached cryptographic `authority_log` anti-rollback verification are implemented and tested.
 
 An independent, clean-room **Agent-Native Workspace Collaboration Schema** written in pure Rust (`MIT OR Apache-2.0`) with zero dependencies on other Trestle sub-projects.
 

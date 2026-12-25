@@ -1,12 +1,12 @@
 [package]
-name = "agent-runtime-cli"
+name = "trestle-agent-cli"
 description = "Bounded JSON Lines subprocess adapter for a host-configured agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/agent-runtime-cli"
+documentation = "https://docs.rs/trestle-agent-cli"
 readme = "../README.md"
 authors.workspace = true
 keywords = ["agent", "execution", "jsonl"]

@@ -14,6 +14,13 @@
 //!   and agent document edit proposals.
 //! - [`graph`]: Pure-Rust [`WorkspaceGraph`] store maintaining atomic patch updates and
 //!   bidirectional `outgoing_refs` / `incoming_refs` indices across documents and cards.
+//! - [`authority_log`]: Cryptographic detached anti-rollback authority log with SHA-256
+//!   hash-chained records, domain-separated Ed25519 [`authority_log::SignedAuthorityHead`]
+//!   verification, rollback protection, and verified projections into
+//!   [`revocation_graph::RevocationGraph`] and [`goal_chain::GoalWatermark`].
+//! - [`revocation_graph`]: Read-only, metadata-only source-lineage and transitive withdrawal
+//!   projection over a contiguous journal.
+//! - [`goal_chain`]: Read-only G0–G5 goal-hierarchy and owner-review verification kernel.
 //!
 //! # Quick Example
 //!
@@ -60,6 +67,7 @@
 //! assert_eq!(rev, 2);
 //! ```
 
+pub mod authority_log;
 pub mod card;
 pub mod document;
 pub mod entity;

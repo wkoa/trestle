@@ -1,6 +1,6 @@
 # Ferry
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust LocalSend Protocol v2 wire types, strict filename/path sanitization, constant-time PIN + TOFU fingerprint verification, consent-first transfer session state machine, async UDP discovery, and streaming HTTP/1.1 transfer client/server are implemented and tested; TLS certificate wrapper leaf crates (`rustls` + `rcgen`) are planned as an optional adapter.
+> **Status**: Stable (`1.0.0 GA`) — Pure-Rust LocalSend Protocol v2 wire types, strict filename/path sanitization, constant-time PIN + TOFU fingerprint verification, consent-first transfer session state machine, async UDP discovery, and streaming HTTP/1.1 transfer client/server are implemented and tested; TLS certificate wrapper leaf crates (`rustls` + `rcgen`) are planned as an optional adapter.
 
 An independent, clean-room **LocalSend v2 Compatible LAN Drop Core** written in pure Rust (`MIT OR Apache-2.0`, `unsafe_code = "forbid"`) with zero dependencies on other Trestle sub-projects.
 

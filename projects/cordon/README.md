@@ -1,6 +1,6 @@
 # Cordon
 
-**Maturity**: `Alpha (v0.1.0)` · **License**: `MIT OR Apache-2.0` · **Safety**: `unsafe_code = "forbid"`
+**Maturity**: `Stable (1.0.0 GA)` · **License**: `MIT OR Apache-2.0` · **Safety**: `unsafe_code = "forbid"`
 
 An independent, zero-trust **Action Bus, Risk-Tiered Policy Gate (`L0–L3`), Privilege-Separated Ed25519 HITL Consent Authority, MCP Server Bridge, and Tauri 2 IPC Bridge** written in pure Rust.
 

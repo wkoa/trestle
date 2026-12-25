@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
@@ -71,17 +71,17 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Internal workspace crates (strictly acyclic DAG)
-agent-runtime-core = { path = "projects/agent-runtime/agent-core", version = "0.1.0" }
-cordon-core = { path = "projects/cordon/cordon-core", version = "0.1.0" }
-waybook-spec = { path = "projects/waybook/waybook-spec", version = "0.1.0" }
-waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "0.1.0" }
-waybook-eval = { path = "projects/waybook/waybook-eval", version = "0.1.0" }
-waybook-store = { path = "projects/waybook/waybook-store", version = "0.1.0" }
-weir-policy = { path = "projects/weir/weir-policy", version = "0.1.0" }
-telepane-proto = { path = "projects/telepane/telepane-proto", version = "0.1.0" }
-telepane-capture = { path = "projects/telepane/telepane-capture", version = "0.1.0" }
-telepane-input = { path = "projects/telepane/telepane-input", version = "0.1.0" }
-telepane-session = { path = "projects/telepane/telepane-session", version = "0.1.0" }
-telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "0.1.0" }
-ferry-proto = { path = "projects/ferry/ferry-proto", version = "0.1.0" }
-tallier-core = { path = "projects/tallier/tallier-core", version = "0.1.0" }
+agent-runtime-core = { path = "projects/agent-runtime/agent-core", version = "1.0.0" }
+cordon-core = { path = "projects/cordon/cordon-core", version = "1.0.0" }
+waybook-spec = { path = "projects/waybook/waybook-spec", version = "1.0.0" }
+waybook-runtime = { path = "projects/waybook/waybook-runtime", version = "1.0.0" }
+waybook-eval = { path = "projects/waybook/waybook-eval", version = "1.0.0" }
+waybook-store = { path = "projects/waybook/waybook-store", version = "1.0.0" }
+weir-policy = { path = "projects/weir/weir-policy", version = "1.0.0" }
+telepane-proto = { path = "projects/telepane/telepane-proto", version = "1.0.0" }
+telepane-capture = { path = "projects/telepane/telepane-capture", version = "1.0.0" }
+telepane-input = { path = "projects/telepane/telepane-input", version = "1.0.0" }
+telepane-session = { path = "projects/telepane/telepane-session", version = "1.0.0" }
+telepane-rtc = { path = "projects/telepane/telepane-rtc", version = "1.0.0" }
+ferry-proto = { path = "projects/ferry/ferry-proto", version = "1.0.0" }
+tallier-core = { path = "projects/tallier/tallier-core", version = "1.0.0" }

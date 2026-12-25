@@ -1,6 +1,6 @@
 # Tallier
 
-> **Status**: Alpha (`v0.1.0`) — Pure-Rust fixed-point double-entry ledger (unifying cash/P&L and physical inventory conservation), SHA-256 tamper-evident journal chain, hardware serial-number lineage registry, multi-level BOM explosion/cost rollup, KiCad/EDA CSV importer, MRP-lite shortage planner, and lightweight manufacturing work orders are implemented and tested.
+> **Status**: Stable (`1.0.0 GA`) — Pure-Rust fixed-point double-entry ledger (unifying cash/P&L and physical inventory conservation), SHA-256 tamper-evident journal chain, versioned `ProductionArchive` capture/restore, hardware serial-number lineage registry, multi-level BOM explosion/cost rollup, KiCad/EDA CSV importer, MRP-lite shortage planner, and lightweight manufacturing work orders are implemented and tested.
 
 An independent, clean-room **Double-Entry Ledger, Inventory & Hardware BOM Engine** written in pure Rust (`MIT OR Apache-2.0`, `unsafe_code = "forbid"`) with zero dependencies on other Trestle sub-projects. Designed for hardware + algorithm one-person companies (OPCs) and lean engineering teams that want audit-grade accounting and stock traceability without a heavyweight ERP.
 
