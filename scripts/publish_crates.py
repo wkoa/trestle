@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish all 26 Trestle crates to crates.io in verified topological DAG order.
+"""Publish all 27 Trestle crates to crates.io in verified topological DAG order.
 
 Usage:
   python3 scripts/publish_crates.py             # Dry-run plan (prints exact publish waves)

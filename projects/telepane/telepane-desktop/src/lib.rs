@@ -1,5 +1,6 @@
 //! Attended single-display desktop sharing. Invitations expire in two minutes.
 //! Both peers must be on a trusted private network. Consent is required on every connection.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod channel;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
