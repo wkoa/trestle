@@ -1,0 +1,273 @@
+{
+  "contract": {
+    "key": {
+      "domain": "fixture-classification",
+      "rubric": "v1",
+      "engine": "rules",
+      "revision": 1
+    },
+    "workspace": "fixture",
+    "goal": {
+      "workspace": "fixture",
+      "id": "goal",
+      "revision": 1
+    },
+    "parent_goal": {
+      "workspace": "fixture",
+      "id": "parent",
+      "revision": 1
+    },
+    "grant": {
+      "workspace": "fixture",
+      "id": "grant",
+      "revision": 1
+    },
+    "authorizer": "fixture-owner",
+    "permitted_actions": [
+      "preview-local"
+    ],
+    "data_scope": [
+      {
+        "workspace": "fixture",
+        "id": "input-correction",
+        "revision": 1
+      },
+      {
+        "workspace": "fixture",
+        "id": "input-holdout",
+        "revision": 1
+      },
+      {
+        "workspace": "fixture",
+        "id": "input-history",
+        "revision": 1
+      }
+    ],
+    "budget_revision": {
+      "workspace": "fixture",
+      "id": "budget",
+      "revision": 1
+    },
+    "limits": {
+      "starts": 2
+    },
+    "cost_owner": "fixture-owner",
+    "reviewer": "fixture-reviewer",
+    "required": [
+      "bounded"
+    ],
+    "objectives": [
+      "quality"
+    ],
+    "dataset": {
+      "workspace": "fixture",
+      "id": "frozen-sample-set",
+      "revision": 1
+    },
+    "samples": {
+      "correction": {
+        "family": "independent-correction",
+        "partition": "correction",
+        "input": {
+          "workspace": "fixture",
+          "id": "input-correction",
+          "revision": 1
+        },
+        "allowed_evidence": [
+          {
+            "workspace": "fixture",
+            "id": "input-correction",
+            "revision": 1
+          }
+        ]
+      },
+      "holdout": {
+        "family": "independent-holdout",
+        "partition": "holdout",
+        "input": {
+          "workspace": "fixture",
+          "id": "input-holdout",
+          "revision": 1
+        },
+        "allowed_evidence": [
+          {
+            "workspace": "fixture",
+            "id": "input-holdout",
+            "revision": 1
+          }
+        ]
+      },
+      "history": {
+        "family": "independent-history",
+        "partition": "history",
+        "input": {
+          "workspace": "fixture",
+          "id": "input-history",
+          "revision": 1
+        },
+        "allowed_evidence": [
+          {
+            "workspace": "fixture",
+            "id": "input-history",
+            "revision": 1
+          }
+        ]
+      }
+    },
+    "allowed_edits": [
+      {
+        "clarification_order": {
+          "workspace": "fixture",
+          "id": "option-1",
+          "revision": 1
+        }
+      }
+    ]
+  },
+  "edit": {
+    "clarification_order": {
+      "workspace": "fixture",
+      "id": "option-1",
+      "revision": 1
+    }
+  },
+  "available": [
+    {
+      "workspace": "fixture",
+      "id": "input-correction",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "input-holdout",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "input-history",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "goal",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "parent",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "grant",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "budget",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "frozen-sample-set",
+      "revision": 1
+    },
+    {
+      "workspace": "fixture",
+      "id": "option-1",
+      "revision": 1
+    }
+  ],
+  "observations": [
+    {
+      "case_id": "correction",
+      "input": {
+        "workspace": "fixture",
+        "id": "input-correction",
+        "revision": 1
+      },
+      "before_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-correction",
+          "revision": 1
+        }
+      ],
+      "after_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-correction",
+          "revision": 1
+        }
+      ],
+      "before": {
+        "bounded": true,
+        "quality": false
+      },
+      "after": {
+        "bounded": true,
+        "quality": true
+      }
+    },
+    {
+      "case_id": "holdout",
+      "input": {
+        "workspace": "fixture",
+        "id": "input-holdout",
+        "revision": 1
+      },
+      "before_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-holdout",
+          "revision": 1
+        }
+      ],
+      "after_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-holdout",
+          "revision": 1
+        }
+      ],
+      "before": {
+        "bounded": true,
+        "quality": false
+      },
+      "after": {
+        "bounded": true,
+        "quality": true
+      }
+    },
+    {
+      "case_id": "history",
+      "input": {
+        "workspace": "fixture",
+        "id": "input-history",
+        "revision": 1
+      },
+      "before_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-history",
+          "revision": 1
+        }
+      ],
+      "after_evidence": [
+        {
+          "workspace": "fixture",
+          "id": "input-history",
+          "revision": 1
+        }
+      ],
+      "before": {
+        "bounded": true,
+        "quality": true
+      },
+      "after": {
+        "bounded": true,
+        "quality": true
+      }
+    }
+  ]
+}

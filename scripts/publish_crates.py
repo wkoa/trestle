@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish all 24 Trestle crates to crates.io in verified topological DAG order.
+"""Publish all 26 Trestle crates to crates.io in verified topological DAG order.
 
 Usage:
   python3 scripts/publish_crates.py             # Dry-run plan (prints exact publish waves)
@@ -33,6 +33,7 @@ PUBLISH_ORDER = [
     "workgraph-schema",
     "ferry-proto",
     "tallier-core",
+    "agent-runtime-core",
     # Wave 2 — depends only on Wave 1
     "cordon-mcp",
     "cordon-tauri-bridge",
@@ -44,6 +45,7 @@ PUBLISH_ORDER = [
     "telepane-ws",
     "ferry-lan",
     "tallier-bom",
+    "agent-runtime-cli",
     # Wave 3 — depends on Wave 1 + Wave 2
     "waybook-eval",
     "waybook-store",

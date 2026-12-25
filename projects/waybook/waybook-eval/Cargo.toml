@@ -16,12 +16,12 @@ categories = ["development-tools"]
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 waybook-runtime.workspace = true
 waybook-spec.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

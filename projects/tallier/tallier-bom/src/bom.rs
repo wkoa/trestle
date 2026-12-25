@@ -50,6 +50,16 @@ pub struct SkuCatalog {
 }
 
 impl SkuCatalog {
+    /// Registered items in stable SKU order, including unused stock.
+    pub fn items(&self) -> impl Iterator<Item = &Sku> {
+        self.skus.values()
+    }
+
+    /// Assemblies in stable product order.
+    pub fn assemblies(&self) -> impl Iterator<Item = &BomSpec> {
+        self.boms.values()
+    }
+
     /// Creates an empty [`SkuCatalog`].
     pub fn new() -> Self {
         Self::default()
@@ -239,76 +249,170 @@ pub fn plan_material_shortages<F>(
 where
     F: Fn(&str) -> String,
 {
-    let requirements = catalog.explode_bom(product_sku, target_units)?;
-    let mut remaining_alt_stock: BTreeMap<String, i64> = BTreeMap::new();
-    let mut lines = Vec::with_capacity(requirements.len());
-    let mut total_purchase_minor: i64 = 0;
-
-    for (sku_code, required_qty) in requirements {
-        let sku = catalog
-            .sku(&sku_code)
-            .ok_or_else(|| BomError::UnknownSku(sku_code.clone()))?;
-        if &sku.currency != currency {
-            return Err(BomError::CurrencyMismatch {
-                sku: sku_code,
-                expected: currency.as_str().to_string(),
-                actual: sku.currency.as_str().to_string(),
-            });
-        }
-
-        let bin_id = bin_account_for_sku(&sku_code);
-        let on_hand_qty = ledger.balance_of(&bin_id).unwrap_or(0).max(0);
-        let mut uncovered = required_qty.saturating_sub(on_hand_qty).max(0);
-        let mut alternate_covered_qty: i64 = 0;
-
-        if uncovered > 0 {
-            for alt_code in &sku.alternates {
-                if uncovered == 0 {
-                    break;
-                }
-                let alt_avail = *remaining_alt_stock
-                    .entry(alt_code.clone())
-                    .or_insert_with(|| {
-                        let alt_bin = bin_account_for_sku(alt_code);
-                        ledger.balance_of(&alt_bin).unwrap_or(0).max(0)
-                    });
-                let take = uncovered.min(alt_avail);
-                if take > 0 {
-                    alternate_covered_qty = alternate_covered_qty
-                        .checked_add(take)
-                        .ok_or(BomError::ArithmeticOverflow)?;
-                    uncovered -= take;
-                    if let Some(slot) = remaining_alt_stock.get_mut(alt_code) {
-                        *slot -= take;
-                    }
-                }
-            }
-        }
-
-        let estimated_cost_minor = sku
-            .unit_cost_minor
-            .checked_mul(uncovered)
-            .ok_or(BomError::ArithmeticOverflow)?;
-        total_purchase_minor = total_purchase_minor
-            .checked_add(estimated_cost_minor)
-            .ok_or(BomError::ArithmeticOverflow)?;
-
-        lines.push(ShortageLine {
-            sku: sku_code,
-            required_qty,
-            on_hand_qty,
-            alternate_covered_qty,
-            shortfall_qty: uncovered,
-            estimated_cost_minor,
-        });
-    }
-
+    // The legacy API treats an absent bin as empty and every catalog price
+    // (including zero) as specified. External snapshots use explicit options.
+    let report = assess_inventory(catalog, product_sku, target_units, currency, |code| {
+        Some(InventoryItem {
+            available_qty: ledger
+                .balance_of(&bin_account_for_sku(code))
+                .unwrap_or(0)
+                .max(0),
+            unit_price_minor: catalog.sku(code).map(|sku| sku.unit_cost_minor),
+            currency: catalog
+                .sku(code)
+                .map(|sku| sku.currency.clone())
+                .unwrap_or_else(|| currency.clone()),
+        })
+    })?;
     Ok(ShortageReport {
-        product_sku: product_sku.to_string(),
+        product_sku: product_sku.to_owned(),
         target_units,
         currency: currency.clone(),
-        total_estimated_purchase_minor: total_purchase_minor,
+        total_estimated_purchase_minor: report
+            .total_minor
+            .ok_or_else(|| BomError::InvalidSpec("missing catalog price".into()))?,
+        lines: report
+            .lines
+            .into_iter()
+            .map(|item| ShortageLine {
+                sku: item.sku,
+                required_qty: item.required_qty,
+                on_hand_qty: item.available_qty,
+                alternate_covered_qty: item.alternate_covered_qty,
+                shortfall_qty: item.shortfall_qty,
+                estimated_cost_minor: item.estimated_minor.unwrap_or_default(),
+            })
+            .collect(),
+    })
+}
+
+/// Stock available for this batch after the host has reconciled reservations.
+/// A missing quote is different from a confirmed zero price.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryItem {
+    pub available_qty: i64,
+    pub unit_price_minor: Option<i64>,
+    pub currency: UnitCode,
+}
+
+/// A verifiable quantity and an optional amount for one primary SKU.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryLine {
+    pub sku: String,
+    pub required_qty: i64,
+    pub available_qty: i64,
+    pub alternate_covered_qty: i64,
+    pub shortfall_qty: i64,
+    pub unit_price_minor: Option<i64>,
+    pub estimated_minor: Option<i64>,
+}
+
+/// A read-only estimate. An absent amount prevents budget approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryAssessment {
+    pub product_sku: String,
+    pub target_units: i64,
+    pub currency: UnitCode,
+    pub lines: Vec<InventoryLine>,
+    pub total_minor: Option<i64>,
+    pub shortfall_count: usize,
+}
+
+/// Read each required SKU once from a host-provided inventory view.
+/// Missing inventory rows fail closed. Unpriced rows still report quantities.
+/// Reserve primary demand before allocating any remaining stock as substitutes.
+pub fn assess_inventory(
+    catalog: &SkuCatalog,
+    product_sku: &str,
+    target_units: i64,
+    currency: &UnitCode,
+    mut read: impl FnMut(&str) -> Option<InventoryItem>,
+) -> Result<InventoryAssessment, BomError> {
+    let requirements = catalog.explode_bom(product_sku, target_units)?;
+    let mut stock = BTreeMap::new();
+    for code in requirements.keys() {
+        let sku = catalog
+            .sku(code)
+            .ok_or_else(|| BomError::UnknownSku(code.clone()))?;
+        for part in std::iter::once(code).chain(sku.alternates.iter()) {
+            if stock.contains_key(part) {
+                continue;
+            }
+            let row = read(part)
+                .ok_or_else(|| BomError::InvalidSpec(format!("missing stock for '{part}'")))?;
+            if row.available_qty < 0 || row.unit_price_minor.is_some_and(|n| n < 0) {
+                return Err(BomError::InvalidSpec(format!(
+                    "negative stock or price for '{part}'"
+                )));
+            }
+            if &row.currency != currency {
+                return Err(BomError::CurrencyMismatch {
+                    sku: part.clone(),
+                    expected: currency.as_str().into(),
+                    actual: row.currency.as_str().into(),
+                });
+            }
+            let spare = row
+                .available_qty
+                .saturating_sub(requirements.get(part).copied().unwrap_or_default())
+                .max(0);
+            stock.insert(part.clone(), (row, spare));
+        }
+    }
+    let mut total = Some(0i64);
+    let mut lines = Vec::with_capacity(requirements.len());
+    for (code, required_qty) in requirements {
+        let sku = catalog
+            .sku(&code)
+            .ok_or_else(|| BomError::UnknownSku(code.clone()))?;
+        let row = stock
+            .get(&code)
+            .ok_or_else(|| BomError::UnknownSku(code.clone()))?
+            .0
+            .clone();
+        let mut outstanding = (required_qty - row.available_qty).max(0);
+        let mut covered = 0i64;
+        for alt in &sku.alternates {
+            if outstanding == 0 {
+                break;
+            }
+            if let Some((_, spare)) = stock.get_mut(alt) {
+                let take = outstanding.min(*spare);
+                outstanding -= take;
+                *spare -= take;
+                covered = covered
+                    .checked_add(take)
+                    .ok_or(BomError::ArithmeticOverflow)?;
+            }
+        }
+        let estimate = match (outstanding, row.unit_price_minor) {
+            (0, _) => Some(0),
+            (_, None) => None,
+            (qty, Some(price)) => Some(qty.checked_mul(price).ok_or(BomError::ArithmeticOverflow)?),
+        };
+        total = match (total, estimate) {
+            (Some(sum), Some(sub)) => {
+                Some(sum.checked_add(sub).ok_or(BomError::ArithmeticOverflow)?)
+            }
+            _ => None,
+        };
+        lines.push(InventoryLine {
+            sku: code,
+            required_qty,
+            available_qty: row.available_qty,
+            alternate_covered_qty: covered,
+            shortfall_qty: outstanding,
+            unit_price_minor: row.unit_price_minor,
+            estimated_minor: estimate,
+        });
+    }
+    Ok(InventoryAssessment {
+        product_sku: product_sku.to_owned(),
+        target_units,
+        currency: currency.clone(),
+        shortfall_count: lines.iter().filter(|l| l.shortfall_qty > 0).count(),
         lines,
+        total_minor: total,
     })
 }
 

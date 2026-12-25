@@ -107,3 +107,19 @@ cargo run -p waybook-cli -- eval projects/waybook/examples/network-diagnose.sop.
 ```
 
 Live execution (without `--mock`) requires wiring a concrete `StepExecutor` backend such as `waybook-cordon` in your host application.
+
+## Recursive improvement experiments
+
+Use `waybook_eval::improvement::compare_replays` with an immutable host
+rubric and paired results from a correction, independent holdouts, and
+previously accepted cases. The candidate must improve on both a correction
+and a holdout. Regressions, missing checks and required failures are
+blocking even when the aggregate improves. This evaluator cannot execute
+tools or publish a version. The host retains project isolation, version
+pinning, real-world outcomes, human review, and rollback.
+
+`waybook_eval::obligations::reconcile` compares a non-empty frozen list of
+expected identifiers against host-inspected records. It reports missing,
+failed, duplicate and unexpected output, including omissions when nothing was
+returned. This mechanical check never authenticates the producer or approves
+the result on a person's behalf.

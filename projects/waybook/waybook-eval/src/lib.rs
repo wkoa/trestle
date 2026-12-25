@@ -32,6 +32,14 @@
 //! assert_eq!(report.findings[0].target, "net.legacy_probe");
 //! ```
 
+pub mod dated_expectations;
+pub mod governed_replay;
+pub mod improvement;
+pub mod labels;
+pub mod obligations;
+pub mod paired_observations;
+pub mod progress;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};

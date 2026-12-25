@@ -1,0 +1,62 @@
+{
+  "before": {
+    "frame": {
+      "workspace": "fixture",
+      "work_family": "release-note",
+      "input_revision": "protocol-v1",
+      "boundary": "first-note-to-reviewed-draft",
+      "period": "per-delivery-v1",
+      "unit": "minutes",
+      "population": "fixture",
+      "quality_rubric_revision": "quality-v1",
+      "required_checks": [
+        "reviewed",
+        "complete"
+      ]
+    },
+    "delivery_id": "delivery-1",
+    "observation_id": "observation-1",
+    "quality_receipt": "qa-1",
+    "quality": {
+      "reviewed": true,
+      "complete": true
+    },
+    "reading": {
+      "kind": "known",
+      "amount": 20,
+      "basis": "self_reported",
+      "method": "owner-time-v1",
+      "receipt": "m-1"
+    }
+  },
+  "after": {
+    "frame": {
+      "workspace": "fixture",
+      "work_family": "release-note",
+      "input_revision": "protocol-v1",
+      "boundary": "first-note-to-reviewed-draft",
+      "period": "per-delivery-v1",
+      "unit": "minutes",
+      "population": "fixture",
+      "quality_rubric_revision": "quality-v1",
+      "required_checks": [
+        "reviewed",
+        "complete"
+      ]
+    },
+    "delivery_id": "delivery-2",
+    "observation_id": "observation-2",
+    "quality_receipt": "qa-2",
+    "quality": {
+      "reviewed": true,
+      "complete": true
+    },
+    "reading": {
+      "kind": "known",
+      "amount": 15,
+      "basis": "self_reported",
+      "method": "owner-time-v1",
+      "receipt": "m-2"
+    }
+  }
+}
