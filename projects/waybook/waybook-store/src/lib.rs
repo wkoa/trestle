@@ -47,7 +47,7 @@ use waybook_runtime::{ExecutionTrace, RunCheckpoint};
 
 const MAX_SOP_ID_LEN: usize = 64;
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
-const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -626,7 +626,6 @@ impl FileLockGuard {
             match open_private_new(&path) {
                 Ok(mut file) => {
                     let _ = writeln!(file, "pid={}", std::process::id());
-                    let _ = file.sync_all();
                     drop(file);
                     return Ok(Self { path });
                 }
