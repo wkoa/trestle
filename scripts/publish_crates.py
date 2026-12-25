@@ -53,6 +53,7 @@ PUBLISH_ORDER = [
     "telepane-session",
     # Wave 4 — depends on Wave 3
     "waybook-cli",
+    "telepane-desktop",
 ]
 
 
