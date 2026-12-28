@@ -1,6 +1,7 @@
 //! Transport-neutral contracts for a bounded, cancellable task. A result is a
 //! candidate artifact. Deciding whether to accept it belongs to the host.
 
+pub mod delegation;
 mod limits;
 pub mod local;
 mod registry;

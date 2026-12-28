@@ -2,13 +2,19 @@
 
 TR-A1 has a first implementation in the 1.1.0 source tree. TR-A2 has an opt-in local step journal in 1.2.0. Distributed scheduling and automatic reconciliation remain out of scope. See the [dependency graph](ARCHITECTURE.md) and [workspace checks](../AGENTS.md).
 
+### 1.3.0 · Agent Runtime
+
+Bound delegation by a shared allowance, depth and parent capabilities. Pause new dispatch, resume and cancel outstanding attempts. A worker cannot complete another group’s ticket. Cancellation is cooperative and does not undo an external effect.
+
+Run `cargo test -p agent-runtime-core delegation` with synthetic data. See [the component documentation](../projects/agent-runtime/README.md).
+
 ## What belongs here
 
 An application decides which roles participate, who owns a source, which model to use, what counts as an acceptable report, and when to notify someone. A reusable library should be able to exercise its contract with synthetic data, a fake clock and a local test executor. It should have no knowledge of accounts, classroom workflows, household records or provider credentials.
 
 | Candidate | Existing capability | Proposed increment | Acceptance test |
 | --- | --- | --- | --- |
-| TR-A1 · Bounded attempts | [Agent Runtime](../projects/agent-runtime/README.md) scopes execution, events and cancellation to an attempt. | Scoped registrations and shared call limits are implemented. Explicit wait and resume events remain open. The caller chooses roles and tools. | Use two independent executors. Exhausting the budget starts no more work. A late event from a cancelled attempt cannot complete its successor. Replay accepts only valid ordering. |
+| TR-A1 · Bounded attempts | [Agent Runtime](../projects/agent-runtime/README.md) scopes execution, events and cancellation to an attempt. | Scoped registrations and shared call limits are implemented. In-memory delegation supports pause and resume. Durable wait events remain open. The caller chooses roles and tools. | Use two independent executors. Exhausting the budget starts no more work. A late event from a cancelled attempt cannot complete its successor. Replay accepts only valid ordering. |
 | TR-A2 · Recoverable steps | [Waybook](../projects/waybook/README.md) runs steps with retries, trace and checkpoint storage. | Local expiring claims, fenced completion and durable receipt references are available for new operations. Keep the executor abstract. A checkpoint alone does not guarantee safe redelivery. | Kill a worker after claim and again after a side effect but before receipt. Reclaim read-only work once. Reject a stale claim. Require reconciliation for an uncertain write. Never infer that an external write failed solely from a timeout. |
 | TR-A3 · Evidence and evaluation | [Workgraph](../projects/workgraph/README.md) represents versioned entities and provenance. [Waybook Eval](../projects/waybook/waybook-eval/) supports governed replay. | First test whether the existing types suffice for revision references and held-out comparisons. Add fields only where a fixture demonstrates a gap. | Revoking a source invalidates its use. Changing the candidate leaves the frozen baseline intact. Missing evidence stays unknown. Replay cannot approve a change. |
 

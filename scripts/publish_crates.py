@@ -122,7 +122,7 @@ def publish_with_retry(crate: str, auto_wait_rate_limit: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Publish Trestle workspace crates to crates.io in DAG order.")
     parser.add_argument("--execute", action="store_true", help="Actually publish crates to crates.io.")
-    parser.add_argument("--version", default="1.2.0", help="Expected crate version to skip if already published.")
+    parser.add_argument("--version", default="1.3.0", help="Expected crate version to skip if already published.")
     parser.add_argument("--delay", type=int, default=25, help="Seconds to wait between publishes for crates.io index propagation.")
     parser.add_argument("--no-wait-rate-limit", action="store_true", help="Exit immediately on crates.io 429 instead of waiting.")
     args = parser.parse_args()

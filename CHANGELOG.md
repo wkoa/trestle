@@ -4,6 +4,12 @@ All notable changes to the Trestle monorepo are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all crates adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-28
+
+- Agent Runtime. Bound delegation by a shared allowance, depth and parent capabilities. Pause new dispatch, resume and cancel outstanding attempts.
+- A worker cannot complete another group’s ticket. Cancellation is cooperative and does not undo an external effect.
+- Existing persisted formats are unchanged. Roll back the host and its dependency lock together, retaining records and receipts.
+
 ## [1.2.0] - 2026-12-28
 
 - Waybook Store adds an opt-in local step journal, expiring claims, one read retry and fenced receipt references.
