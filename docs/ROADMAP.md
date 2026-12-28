@@ -8,6 +8,12 @@ Bound delegation by a shared allowance, depth and parent capabilities. Pause new
 
 Run `cargo test -p agent-runtime-core delegation` with synthetic data. See [the component documentation](../projects/agent-runtime/README.md).
 
+### 1.4.0 · Workgraph
+
+Recheck frozen evidence against the current journal generation, scoped revisions and dependencies. Revoked sources cannot support a current result. Unavailable information cannot establish validity.
+
+Run `cargo test -p workgraph-schema revocation_graph` with synthetic data. See [the component documentation](../projects/workgraph/README.md).
+
 ## What belongs here
 
 An application decides which roles participate, who owns a source, which model to use, what counts as an acceptable report, and when to notify someone. A reusable library should be able to exercise its contract with synthetic data, a fake clock and a local test executor. It should have no knowledge of accounts, classroom workflows, household records or provider credentials.
@@ -16,7 +22,7 @@ An application decides which roles participate, who owns a source, which model t
 | --- | --- | --- | --- |
 | TR-A1 · Bounded attempts | [Agent Runtime](../projects/agent-runtime/README.md) scopes execution, events and cancellation to an attempt. | Scoped registrations and shared call limits are implemented. In-memory delegation supports pause and resume. Durable wait events remain open. The caller chooses roles and tools. | Use two independent executors. Exhausting the budget starts no more work. A late event from a cancelled attempt cannot complete its successor. Replay accepts only valid ordering. |
 | TR-A2 · Recoverable steps | [Waybook](../projects/waybook/README.md) runs steps with retries, trace and checkpoint storage. | Local expiring claims, fenced completion and durable receipt references are available for new operations. Keep the executor abstract. A checkpoint alone does not guarantee safe redelivery. | Kill a worker after claim and again after a side effect but before receipt. Reclaim read-only work once. Reject a stale claim. Require reconciliation for an uncertain write. Never infer that an external write failed solely from a timeout. |
-| TR-A3 · Evidence and evaluation | [Workgraph](../projects/workgraph/README.md) represents versioned entities and provenance. [Waybook Eval](../projects/waybook/waybook-eval/) supports governed replay. | First test whether the existing types suffice for revision references and held-out comparisons. Add fields only where a fixture demonstrates a gap. | Revoking a source invalidates its use. Changing the candidate leaves the frozen baseline intact. Missing evidence stays unknown. Replay cannot approve a change. |
+| TR-A3 · Evidence and evaluation | [Workgraph](../projects/workgraph/README.md) represents versioned entities and provenance. [Waybook Eval](../projects/waybook/waybook-eval/) supports governed replay. | Use the existing revocation journal to recheck versioned evidence and its ancestors. Held-out comparisons remain a separate concern. | Revoking a source invalidates its use. Changing the candidate leaves the frozen baseline intact. Missing evidence stays unknown. Replay cannot approve a change. |
 
 ## Admission and release
 

@@ -78,6 +78,19 @@ pub enum SourceState {
     DependencyUnavailable,
 }
 
+/// Result of checking a whole independently required inventory. No identifiers,
+/// missing counts or intermediate decisions are disclosed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum EvidenceState {
+    /// Exact revision coverage with live and visible lineage in this snapshot.
+    Current,
+    /// The complete visible inventory contains unusable evidence.
+    Unavailable,
+    /// Missing, mismatched, hidden or untrusted evidence cannot be verified.
+    Unknown,
+}
+
 /// Only opaque, host-approved source metadata is suitable for audit display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Audit {
@@ -235,13 +248,12 @@ impl RevocationGraph {
             .flatten()
     }
 
-    fn visible_path(
+    fn visible_paths(
         &self,
-        idx: usize,
+        mut pending: Vec<usize>,
         may_inspect: &mut impl FnMut(&ScopedReference) -> bool,
     ) -> bool {
         let mut seen = BTreeSet::new();
-        let mut pending = vec![idx];
         while let Some(current) = pending.pop() {
             if seen.insert(current) {
                 let node = &self.nodes[current];
@@ -268,11 +280,69 @@ impl RevocationGraph {
             return None;
         }
         let idx = self.position(reference)?;
-        self.visible_path(idx, &mut may_inspect).then(|| Audit {
-            reference: reference.clone(),
-            state: self.nodes[idx].state,
-            observed_at: self.head.sequence,
-        })
+        self.visible_paths(vec![idx], &mut may_inspect)
+            .then(|| Audit {
+                reference: reference.clone(),
+                state: self.nodes[idx].state,
+                observed_at: self.head.sequence,
+            })
+    }
+
+    /// Compare proposed citations with a nonempty, independently frozen set of
+    /// exact versions. The host pins the generation and required references from
+    /// an authenticated snapshot before asking a producer to supply citations.
+    /// A single source audit cannot detect omitted required inputs.
+    ///
+    /// Order is immaterial. Duplicates, substitutions and extra citations fail
+    /// closed. Check each shared ancestor once, including replacement lineage.
+    /// Insufficient visibility takes precedence over any withdrawal reason.
+    /// Run under a consistent host snapshot. Recheck on delivery and enforce
+    /// body access separately. This result neither grants access nor evaluates
+    /// whether the sources support a claim.
+    pub fn review_evidence(
+        &self,
+        current_head: &JournalHead,
+        frozen_generation: u64,
+        required: &[ScopedReference],
+        cited: &[ScopedReference],
+        mut may_inspect: impl FnMut(&ScopedReference) -> bool,
+    ) -> EvidenceState {
+        if current_head != &self.head
+            || frozen_generation != self.head.generation
+            || required.is_empty()
+            || required.len() > self.nodes.len()
+        {
+            return EvidenceState::Unknown;
+        }
+        let mut expected = BTreeSet::new();
+        let mut roots = Vec::with_capacity(required.len());
+        for item in required {
+            let Some(idx) = self.position(item) else {
+                return EvidenceState::Unknown;
+            };
+            if !expected.insert(idx) {
+                return EvidenceState::Unknown;
+            }
+            roots.push(idx);
+        }
+        // Only trusted roots influence the ACL call sequence. Do not let a
+        // proposed citation probe a hidden inventory through callback counts.
+        if !self.visible_paths(roots.clone(), &mut may_inspect) || required.len() != cited.len() {
+            return EvidenceState::Unknown;
+        }
+        for item in cited {
+            if !self.position(item).is_some_and(|idx| expected.remove(&idx)) {
+                return EvidenceState::Unknown;
+            }
+        }
+        let live = roots
+            .iter()
+            .all(|&idx| self.nodes[idx].state == SourceState::Current);
+        if live {
+            EvidenceState::Current
+        } else {
+            EvidenceState::Unavailable
+        }
     }
 
     /// Materialize a body only when this precise version is currently usable.
@@ -335,5 +405,214 @@ impl RevocationGraph {
             }
         }
         accessible[target].then_some(visible)
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+    use crate::EntityKind;
+    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn source(id: &str) -> Result<ScopedReference> {
+        Ok(ScopedReference {
+            scope: "sample".into(),
+            entity: EntityRef::new(EntityKind::Document, id)?,
+            revision: 1,
+            deleted: false,
+        })
+    }
+
+    fn add(reference: &ScopedReference, parents: &[ScopedReference]) -> Change {
+        Change::Register {
+            reference: reference.clone(),
+            derives_from: parents.to_vec(),
+            replaces: None,
+        }
+    }
+
+    fn restore(changes: Vec<Change>) -> Result<(RevocationGraph, JournalHead)> {
+        let entries: Vec<_> = changes
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| JournalEntry {
+                action,
+                generation: 2,
+                sequence: index as u64 + 1,
+            })
+            .collect();
+        let head = JournalHead {
+            scope: "sample".into(),
+            generation: 2,
+            sequence: entries.len() as u64,
+        };
+        Ok((
+            RevocationGraph::restore(&head, Some(&entries), |_| true)?,
+            head,
+        ))
+    }
+
+    #[test]
+    fn valid_individual_audits_cannot_establish_complete_coverage() -> Result {
+        let (a, b, c) = (source("a")?, source("b")?, source("c")?);
+        let (graph, head) = restore(vec![add(&a, &[]), add(&b, &[]), add(&c, &[])])?;
+        let required = [a.clone(), b.clone()];
+        assert_eq!(
+            graph.audit(&head, &a, |_| true).map(|a| a.state),
+            Some(SourceState::Current)
+        );
+        let review =
+            |items: &[ScopedReference]| graph.review_evidence(&head, 2, &required, items, |_| true);
+        assert_eq!(review(&[b.clone(), a.clone()]), EvidenceState::Current);
+        assert_eq!(review(&required[..1]), EvidenceState::Unknown);
+        assert_eq!(review(&[a.clone(), c.clone()]), EvidenceState::Unknown);
+        assert_eq!(review(&[a.clone(), b.clone(), c]), EvidenceState::Unknown);
+        let duplicate = [a.clone(), a.clone()];
+        assert_eq!(review(&duplicate), EvidenceState::Unknown);
+        assert_eq!(
+            graph.review_evidence(&head, 2, &duplicate, &duplicate, |_| true),
+            EvidenceState::Unknown
+        );
+        assert_eq!(
+            graph.review_evidence(&head, 2, &[], &[], |_| true),
+            EvidenceState::Unknown
+        );
+        for bad in [
+            ScopedReference {
+                revision: 2,
+                ..a.clone()
+            },
+            ScopedReference {
+                scope: "another".into(),
+                ..a.clone()
+            },
+            ScopedReference { deleted: true, ..a },
+        ] {
+            assert_eq!(review(&[bad, b.clone()]), EvidenceState::Unknown);
+        }
+        assert_eq!(
+            graph.review_evidence(&head, 1, &required, &required, |_| true),
+            EvidenceState::Unknown
+        );
+        let advanced = JournalHead {
+            sequence: 4,
+            ..head
+        };
+        assert_eq!(
+            graph.review_evidence(&advanced, 2, &required, &required, |_| true),
+            EvidenceState::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_upstream_visibility_and_withdrawal_are_rechecked() -> Result {
+        let root = source("root")?;
+        let middle = source("middle")?;
+        let pair = [source("first")?, source("second")?];
+        let changes = vec![
+            add(&root, &[]),
+            add(&middle, std::slice::from_ref(&root)),
+            add(&pair[0], std::slice::from_ref(&middle)),
+            add(&pair[1], std::slice::from_ref(&middle)),
+        ];
+        let (graph, head) = restore(changes.clone())?;
+        let mut visits = 0;
+        assert_eq!(
+            graph.review_evidence(&head, 2, &pair, &pair, |_| {
+                visits += 1;
+                true
+            }),
+            EvidenceState::Current
+        );
+        assert_eq!(visits, 4);
+        assert_eq!(
+            graph.review_evidence(&head, 2, &pair, &pair, |r| r != &root),
+            EvidenceState::Unknown
+        );
+        for target in [&root, &pair[0]] {
+            let mut journal = changes.clone();
+            journal.push(Change::Invalidate {
+                reference: target.clone(),
+                reason: Invalidated::Withdrawn,
+            });
+            let (withdrawn, current) = restore(journal)?;
+            assert_eq!(
+                withdrawn.review_evidence(&current, 2, &pair, &pair, |_| true),
+                EvidenceState::Unavailable
+            );
+            assert_eq!(
+                withdrawn.review_evidence(&current, 2, &pair, &pair, |r| r != &pair[1]),
+                EvidenceState::Unknown
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_cannot_change_acl_visits_on_a_hidden_replacement_path() -> Result {
+        let original = source("sample")?;
+        let latest = ScopedReference {
+            revision: 2,
+            ..original.clone()
+        };
+        let (graph, head) = restore(vec![
+            add(&original, &[]),
+            Change::Register {
+                reference: latest.clone(),
+                derives_from: vec![],
+                replaces: Some(original.clone()),
+            },
+        ])?;
+        let required = std::slice::from_ref(&latest);
+        let unknown = source("unregistered")?;
+        for cited in [
+            required,
+            std::slice::from_ref(&original),
+            std::slice::from_ref(&unknown),
+            &[],
+        ] {
+            let mut visited = Vec::new();
+            let outcome = graph.review_evidence(&head, 2, required, cited, |r| {
+                visited.push(r.revision);
+                r != &original
+            });
+            assert_eq!(outcome, EvidenceState::Unknown);
+            assert_eq!(visited, [2, 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_scope_and_ancestry_are_preserved() -> Result {
+        let first = source("revision")?;
+        let next = ScopedReference {
+            revision: 2,
+            ..first.clone()
+        };
+        let (graph, head) = restore(vec![
+            add(&first, &[]),
+            Change::Register {
+                reference: next.clone(),
+                derives_from: vec![],
+                replaces: Some(first.clone()),
+            },
+        ])?;
+        let prior = std::slice::from_ref(&first);
+        let latest = std::slice::from_ref(&next);
+        assert_eq!(
+            graph.review_evidence(&head, 2, prior, prior, |_| true),
+            EvidenceState::Unavailable
+        );
+        assert_eq!(
+            graph.review_evidence(&head, 2, latest, latest, |r| r != &first),
+            EvidenceState::Unknown
+        );
+        assert_eq!(
+            graph.review_evidence(&head, 2, latest, latest, |_| true),
+            EvidenceState::Current
+        );
+        assert!(restore(vec![add(&first, prior)]).is_err());
+        Ok(())
     }
 }

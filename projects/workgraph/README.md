@@ -47,3 +47,20 @@ permission. Stale, deleted and unauthorized pointers return no content.
 `intent::IntentDraft` distinguishes note, reminder, check and delegation
 candidates with unresolved fields. It is a read-only interpretation, not
 consent or an executable tool call.
+
+## Evidence review in 1.4.0
+
+An individual source audit cannot detect a citation omitted from a report.
+Before composition the host independently freezes a nonempty set of scoped,
+versioned references and the journal generation. At each delivery, use
+`RevocationGraph::review_evidence` with that inventory, the proposed citations,
+the independently trusted current head and a fresh visibility check.
+Only `EvidenceState::Current` has exact coverage and usable, visible ancestry.
+`Unavailable` indicates a fully visible set with a withdrawn, expired,
+superseded or otherwise unusable dependency. Missing, hidden and inconsistent
+inputs yield `Unknown`. Both outcomes block use without identifying hidden
+sources. A new journal generation requires a new inventory.
+
+The review shares the existing projection and requires no stored schema change.
+It checks citation coverage and lineage only. Hosts separately verify payload
+access and substantive support for claims. Recheck on changes to access or data.
