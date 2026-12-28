@@ -4,6 +4,8 @@ An independent, clean-room Rust monorepo hosting modular, permissive (`MIT OR Ap
 
 Each sub-project under `projects/` is designed with a standalone identity, an independent README, runnable examples, and a strictly acyclic dependency boundary so it can be consumed on its own or split into its own repository without friction.
 
+[Roadmap for reusable execution and review contracts](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
+
 ## Independent Projects
 
 | Project | Path | Purpose | Status |
