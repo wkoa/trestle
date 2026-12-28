@@ -29,6 +29,8 @@
 //! assert_eq!(store.claim_checkpoint(cp.run_id).expect("second claim"), None);
 //! ```
 
+pub mod recovery;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};

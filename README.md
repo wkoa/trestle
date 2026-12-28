@@ -6,7 +6,7 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 
 [Roadmap for reusable execution and review contracts](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
 
-The 1.1.0 source tree adds scoped execution and shared call accounting to Agent Runtime. The table records the last GA baseline. Hosts should pin a reviewed revision. No persisted format changes.
+The 1.2.0 source tree adds opt-in step recovery to Waybook Store, following the scoped execution and call limits introduced in 1.1.0. The table records the initial GA baseline. Hosts should pin a reviewed revision.
 
 ## Independent Projects
 

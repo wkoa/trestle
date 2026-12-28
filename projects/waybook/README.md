@@ -123,3 +123,13 @@ expected identifiers against host-inspected records. It reports missing,
 failed, duplicate and unexpected output, including omissions when nothing was
 returned. This mechanical check never authenticates the producer or approves
 the result on a person's behalf.
+
+## Local step recovery (1.2.0)
+
+Use `FsStore::claim_step` for **new** operations on a trusted local filesystem. The host must durably bind a unique step UUID to one immutable request, requester and effect before dispatch. A workflow ID alone cannot distinguish its steps. Reuse that same UUID for retries. Choose `Write` for any operation with potential side effects. The store checks effect consistency, not the request contents.
+
+1. Provide a consistent nondecreasing clock across workers and restarts. Use one unit for `now` and the positive TTL. Only the holder of `Claim::Acquired` may proceed. Recheck host authorization and `lease_is_current` with fresh time before dispatch.
+2. A live lease yields `Busy`. An expired read can be reclaimed once. Further loss or any expired write yields `NeedsReview`. Never automatically repeat an uncertain write. Reconcile against the destination using its own idempotency key and receipts.
+3. Save the outcome durably in the host before calling `finish_step`. Only the current lease may record a non-nil receipt UUID. Repeating that receipt with the same lease returns `Duplicate`. Inspect the reference via `step_receipt` even on a read-only handle. A missing reference cannot prove that a write failed.
+
+A private `recovery-v1` directory holds at most three immutable records per step. Publishing a synced temporary file via an atomic hard link arbitrates completion and takeover. Unsupported filesystems must fail closed. Directory sync is Unix-only. The host must provision a durable root. Preserve the journal, including when reverting the consumer. Do not remove records or run legacy checkpoint consumption for the same operation. This mechanism fences local receipts only. External writes still need destination-side protection. The tests model process exits, not power loss.
