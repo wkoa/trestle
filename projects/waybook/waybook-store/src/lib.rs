@@ -773,6 +773,29 @@ mod tests {
     }
 
     #[test]
+    fn fs_reopen_distinguishes_suspension_from_a_consumed_claim() -> Result<(), StoreError> {
+        let dir = std::env::temp_dir().join(format!("waybook-reopen-{}", Uuid::new_v4()));
+        let cp = sample_checkpoint("sop-reopen");
+        FsStore::open(&dir)?.save_checkpoint(&cp)?;
+
+        // Simulate a fresh worker, then lose its claimed value before recording an outcome.
+        {
+            let worker = FsStore::open(&dir)?;
+            assert_eq!(worker.load_checkpoint(cp.run_id)?.as_ref(), Some(&cp));
+            assert_eq!(worker.claim_checkpoint(cp.run_id)?.as_ref(), Some(&cp));
+        }
+
+        // A consumed checkpoint is neither a lease nor proof that an effect succeeded.
+        let observer = FsStore::open(&dir)?;
+        assert!(observer.load_checkpoint(cp.run_id)?.is_none());
+        assert!(observer.claim_checkpoint(cp.run_id)?.is_none());
+        assert!(observer.list_checkpoints()?.is_empty());
+        assert!(observer.load_traces(&cp.sop_id)?.is_empty());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn fs_store_atomic_claim_prevents_concurrent_double_resume() {
         let dir = std::env::temp_dir().join(format!("waybook-claim-test-{}", Uuid::new_v4()));
         let store = Arc::new(FsStore::open(&dir).unwrap());

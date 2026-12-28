@@ -20,3 +20,16 @@ An application decides which roles participate, who owns a source, which model t
 4. Review and publish the library independently. Consumers opt into an immutable revision, update their own lockfiles, and run integration tests. Reverting a consumer pin must leave durable receipts intact.
 
 No new service, database, mandatory dependency or model is selected by this plan.
+
+## Contract baseline for TR-A1 to TR-A3
+
+The checks below exercise existing boundaries. They neither add a service dependency nor implement the proposed lease API.
+
+| Contract | Reproduce from the repository root | What a passing check establishes |
+| --- | --- | --- |
+| Delegated authority | `cargo test -p cordon-core enforces_risk_tiers_scope_intersection_and_single_use_consent` | Effective scopes and consent remain mandatory even when a caller has a separate resource policy engine. |
+| Attempt control | `cargo test -p agent-runtime-core terminal_state_rejects_late_updates_and_old_attempts` | A duplicate event, a sequence gap, or an event from an older attempt cannot silently advance the active attempt. |
+| Claim exclusivity | `cargo test -p waybook-store fs_store_atomic_claim_prevents_concurrent_double_resume` | Only one of eight concurrent claimants receives the checkpoint. |
+| Recovery gap | `cargo test -p waybook-store fs_reopen_distinguishes_suspension_from_a_consumed_claim` | Reopening storage recovers an unclaimed suspension. After claim, reopening without a recorded outcome finds neither a pending checkpoint nor a trace. No process kill or power failure is simulated. |
+
+A host may supply an external policy engine or scheduler. Treat a policy evaluation error as a reason to stop sensitive operations. Recheck identity and authorization before a resumed effect. Assign retry ownership to one layer. Keep execution attempts distinct from durable business receipts. Use synthetic event categories and outcomes for evaluation, with no caller payloads in spans. If the host already provides leases and replay, test that adapter before proposing another scheduler.
