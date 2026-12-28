@@ -39,6 +39,7 @@ pub mod labels;
 pub mod obligations;
 pub mod paired_observations;
 pub mod progress;
+pub mod skill_replay;
 
 use std::collections::{BTreeMap, BTreeSet};
 

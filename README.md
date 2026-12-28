@@ -6,7 +6,7 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 
 [Roadmap for reusable execution and review contracts](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
 
-The 1.4.0 source tree extends Workgraph. Recheck frozen evidence against the current journal generation, scoped revisions and dependencies. See [the changelog](CHANGELOG.md) for earlier increments. The table records the initial GA baseline.
+The 1.5.0 source tree extends Waybook Eval. Compare candidate skills on fixed observations against a frozen baseline and distinguish regressions from incomplete evidence. See [the changelog](CHANGELOG.md) for earlier increments. The table records the initial GA baseline.
 
 ## Independent Projects
 

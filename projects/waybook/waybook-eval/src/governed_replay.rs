@@ -130,7 +130,7 @@ fn stop(state: State, reason: Reason) -> Preview {
     }
 }
 
-fn valid_context(f: &FrozenContract) -> bool {
+pub(crate) fn valid_context(f: &FrozenContract) -> bool {
     let scope = &f.workspace;
     [
         &f.workspace,
@@ -175,6 +175,20 @@ fn valid_context(f: &FrozenContract) -> bool {
         })
 }
 
+pub(crate) fn independent_samples(frozen: &FrozenContract) -> bool {
+    let mut families = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
+    for sample in frozen.samples.values() {
+        // Different revisions of the same input document are not independent holdouts.
+        if !families.insert(&sample.family)
+            || !inputs.insert((&sample.input.workspace, &sample.input.id))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Rebuild a correction/holdout/history result under an identical governance contract.
 /// The trusted host provides the current set of visible, valid and non-revoked data and governance references.
 /// No calls to clocks, inference, storage, networks or policy activation.
@@ -209,15 +223,8 @@ pub fn preview(
     {
         return stop(Gap, Reason::EvidenceUnavailable);
     }
-    let mut families = BTreeSet::new();
-    let mut inputs = BTreeSet::new();
-    for sample in frozen.samples.values() {
-        // Different revisions of the same input document are not independent holdouts.
-        if !families.insert(&sample.family)
-            || !inputs.insert((&sample.input.workspace, &sample.input.id))
-        {
-            return stop(Rejected, Reason::NonIndependentSamples);
-        }
+    if !independent_samples(frozen) {
+        return stop(Rejected, Reason::NonIndependentSamples);
     }
     if !frozen
         .samples

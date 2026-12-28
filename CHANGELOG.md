@@ -4,6 +4,12 @@ All notable changes to the Trestle monorepo are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all crates adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-28
+
+- Waybook Eval. Compare candidate skills on fixed observations against a frozen baseline and distinguish regressions from incomplete evidence.
+- Assessment remains advisory. Neither replay nor a favorable comparison approves a change or applies a rollback.
+- Existing persisted formats are unchanged. Roll back the host and its dependency lock together, retaining records and receipts.
+
 ## [1.4.0] - 2026-12-28
 
 - Workgraph. Recheck frozen evidence against the current journal generation, scoped revisions and dependencies.
