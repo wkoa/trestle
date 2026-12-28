@@ -1,6 +1,6 @@
 # Reusable execution and review contracts
 
-These proposals are open for evaluation after the 1.0.0 baseline. None changes a published API or release commitment. See the [dependency graph](ARCHITECTURE.md) and [workspace checks](../AGENTS.md).
+TR-A1 has a first implementation in the 1.1.0 source tree. The remaining proposals are open for evaluation. See the [dependency graph](ARCHITECTURE.md) and [workspace checks](../AGENTS.md).
 
 ## What belongs here
 
@@ -8,7 +8,7 @@ An application decides which roles participate, who owns a source, which model t
 
 | Candidate | Existing capability | Proposed increment | Acceptance test |
 | --- | --- | --- | --- |
-| TR-A1 · Bounded attempts | [Agent Runtime](../projects/agent-runtime/README.md) scopes execution, events and cancellation to an attempt. | Evaluate a caller-supplied turn budget with explicit stop, wait and resume events. The caller chooses roles and tools. | Use two independent executors. Exhausting the budget starts no more work. A late event from a cancelled attempt cannot complete its successor. Replay accepts only valid ordering. |
+| TR-A1 · Bounded attempts | [Agent Runtime](../projects/agent-runtime/README.md) scopes execution, events and cancellation to an attempt. | Scoped registrations and shared call limits are implemented. Explicit wait and resume events remain open. The caller chooses roles and tools. | Use two independent executors. Exhausting the budget starts no more work. A late event from a cancelled attempt cannot complete its successor. Replay accepts only valid ordering. |
 | TR-A2 · Recoverable steps | [Waybook](../projects/waybook/README.md) runs steps with retries, trace and checkpoint storage. | Explore expiring claims, fenced completion and durable receipts for restartable work. Keep the executor abstract. A checkpoint alone does not guarantee safe redelivery. | Kill a worker after claim and again after a side effect but before receipt. Reclaim read-only work once. Reject a stale claim. Require reconciliation for an uncertain write. Never infer that an external write failed solely from a timeout. |
 | TR-A3 · Evidence and evaluation | [Workgraph](../projects/workgraph/README.md) represents versioned entities and provenance. [Waybook Eval](../projects/waybook/waybook-eval/) supports governed replay. | First test whether the existing types suffice for revision references and held-out comparisons. Add fields only where a fixture demonstrates a gap. | Revoking a source invalidates its use. Changing the candidate leaves the frozen baseline intact. Missing evidence stays unknown. Replay cannot approve a change. |
 

@@ -6,6 +6,8 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 
 [Roadmap for reusable execution and review contracts](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
 
+The 1.1.0 source tree adds scoped execution and shared call accounting to Agent Runtime. The table records the last GA baseline. Hosts should pin a reviewed revision. No persisted format changes.
+
 ## Independent Projects
 
 | Project | Path | Purpose | Status |

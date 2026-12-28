@@ -1,7 +1,12 @@
 //! Transport-neutral contracts for a bounded, cancellable task. A result is a
 //! candidate artifact. Deciding whether to accept it belongs to the host.
 
+mod limits;
 pub mod local;
+mod registry;
+
+pub use limits::CallBudget;
+pub use registry::{AttemptRegistry, Registration, RegistrationError};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

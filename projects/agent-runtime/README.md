@@ -19,6 +19,12 @@ files and network with a host policy before enabling a real executable.
 The adapter provides neither a general command interface for end users nor
 an OS sandbox. There is no provider dependency. ACP transport is pending.
 
+## Scoped execution in 1.1.0
+
+A host creates one `AttemptRegistry<Scope, Key>` and keeps the returned guard alive while a worker runs. Scope cancellation targets all current attempts in that group. Dropping an old guard cannot retire a replacement even when the key is reused. Cancellation is cooperative. Wait for quiescence separately when required. A registry is process-local and carries no authority to retry an external write.
+
+Create a single `CallBudget` for primary, batched and fallback execution. Offer tools only while capacity remains. Check `try_charge()` before each dispatch, including retries, and persist usage at the host boundary. A final text-only response consumes no tool call. The host still decides which work is allowed.
+
 ## Offline checks
 
 Run `cargo test -p agent-runtime-core -p trestle-agent-cli` from the workspace.

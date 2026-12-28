@@ -4,6 +4,12 @@ All notable changes to the Trestle monorepo are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all crates adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-28
+
+- Agent Runtime adds scoped attempt registration with duplicate rejection, signal isolation and safe key reuse.
+- CallBudget shares one attempt count across primary and fallback dispatch. Hosts retain policy, authorization and durable records.
+- The workspace advances together. Existing interfaces, persisted events and checkpoint formats remain compatible. To roll back, restore the prior consumer and its pinned lockfile together.
+
 ## [1.0.0] - 2026-12-25
 
 First General Availability (GA) release of the Trestle monorepo across all **8 independent sub-projects** and **27 zero-`unsafe` workspace crates** (`MIT OR Apache-2.0`).
