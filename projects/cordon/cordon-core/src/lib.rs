@@ -1484,4 +1484,267 @@ mod tests {
             Err(CordonError::InvalidConsent(msg)) if msg.contains("already consumed")
         ));
     }
+
+    #[test]
+    fn audit_log_from_anchor_continues_chain_and_validates_inputs() {
+        let first = AuditLog::new();
+        for i in 0..3u64 {
+            first
+                .record_external_denial(
+                    "alice@example.com",
+                    None,
+                    format!("act.{i}"),
+                    None,
+                    "aa".repeat(32),
+                    None,
+                    "denied",
+                )
+                .unwrap();
+        }
+        let prior = first.entries().unwrap();
+        let last = prior.last().unwrap().clone();
+
+        // Reject invalid anchors cleanly.
+        assert!(matches!(
+            AuditLog::from_anchor(0, AUDIT_GENESIS_HASH),
+            Err(CordonError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            AuditLog::from_anchor(2, "not-a-hex-hash"),
+            Err(CordonError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            AuditLog::from_anchor(1, &last.entry_hash),
+            Err(CordonError::InvalidParams(_))
+        ));
+
+        // Resume chain from persisted anchor (seq 4, last.entry_hash).
+        let resumed = AuditLog::from_anchor(last.seq + 1, &last.entry_hash).unwrap();
+        assert!(resumed.is_empty().unwrap());
+        assert!(resumed.verify_chain().unwrap());
+
+        let e4 = resumed
+            .record_event(AuditEvent {
+                principal_id: "alice@example.com".into(),
+                agent_id: Some("ops".into()),
+                action: "act.3".into(),
+                risk_tier: Some(RiskTier::L0ReadOnly),
+                params_digest: "bb".repeat(32),
+                consent_nonce: None,
+                outcome: AuditOutcome::Allowed,
+            })
+            .unwrap();
+        let e5 = resumed
+            .record_event(AuditEvent {
+                principal_id: "alice@example.com".into(),
+                agent_id: None,
+                action: "act.4".into(),
+                risk_tier: Some(RiskTier::L0ReadOnly),
+                params_digest: "cc".repeat(32),
+                consent_nonce: None,
+                outcome: AuditOutcome::Allowed,
+            })
+            .unwrap();
+        assert_eq!(e4.seq, 4);
+        assert_eq!(e4.prev_hash, last.entry_hash);
+        assert_eq!(e5.seq, 5);
+        assert!(resumed.verify_chain().unwrap());
+
+        let mut combined = prior;
+        combined.extend(resumed.entries().unwrap());
+        assert!(verify_audit_entries(&combined));
+
+        // Bounded anchored log preserves verification after eviction.
+        let bounded =
+            AuditLog::from_anchor_with_max_entries(last.seq + 1, &last.entry_hash, 1).unwrap();
+        for i in 0..3u64 {
+            bounded
+                .record_external_denial(
+                    "alice@example.com",
+                    None,
+                    format!("bounded.{i}"),
+                    None,
+                    "dd".repeat(32),
+                    None,
+                    "denied",
+                )
+                .unwrap();
+        }
+        let retained = bounded.entries().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].seq, 6);
+        assert!(bounded.verify_chain().unwrap());
+    }
+
+    #[tokio::test]
+    async fn recursive_schema_validation_enforces_nested_objects_items_enum_bounds_and_depth() {
+        let authority = Arc::new(ConsentAuthority::generate());
+        let audit = Arc::new(AuditLog::new());
+        let mut registry = ActionRegistry::new(authority, audit);
+
+        let schema = json!({
+            "type": "object",
+            "required": ["mode", "target", "tags"],
+            "additionalProperties": false,
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["dry_run", "apply"]
+                },
+                "retries": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5
+                },
+                "target": {
+                    "type": "object",
+                    "required": ["host", "port"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "host": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                    }
+                },
+                "tags": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "items": {
+                        "type": "string",
+                        "minLength": 2,
+                        "maxLength": 16
+                    }
+                }
+            }
+        });
+
+        registry
+            .register(Arc::new(EchoAction {
+                desc: ActionDescriptor {
+                    name: "route.plan".into(),
+                    description: "Validate recursive route plan".into(),
+                    risk_tier: RiskTier::L0ReadOnly,
+                    required_scopes: vec!["net:read".into()],
+                    input_schema: schema,
+                },
+            }))
+            .unwrap();
+
+        let ctx = make_ctx(&["net:read"], None);
+
+        // Valid nested payload succeeds.
+        assert!(registry
+            .invoke(
+                &ctx,
+                ActionRequest {
+                    action: "route.plan".into(),
+                    params: json!({
+                        "mode": "dry_run",
+                        "retries": 3,
+                        "target": { "host": "verify.example.com", "port": 443 },
+                        "tags": ["net", "split"]
+                    }),
+                    consent: None,
+                }
+            )
+            .await
+            .is_ok());
+
+        // Invalid nested cases must all fail with InvalidParams.
+        let invalid_cases = [
+            // Invalid enum value
+            json!({
+                "mode": "force",
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["net"]
+            }),
+            // Numeric bound violations (minimum / maximum)
+            json!({
+                "mode": "apply",
+                "retries": 0,
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["net"]
+            }),
+            json!({
+                "mode": "apply",
+                "retries": 6,
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["net"]
+            }),
+            // Nested object missing required field
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com" },
+                "tags": ["net"]
+            }),
+            // Nested object additionalProperties violation
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 443, "extra": true },
+                "tags": ["net"]
+            }),
+            // Nested object field bound violation
+            json!({
+                "mode": "apply",
+                "target": { "host": "", "port": 443 },
+                "tags": ["net"]
+            }),
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 70000 },
+                "tags": ["net"]
+            }),
+            // Array minItems / maxItems violations
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": []
+            }),
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["aa", "bb", "cc", "dd"]
+            }),
+            // Array item schema violation (type and minLength)
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["ok", 42]
+            }),
+            json!({
+                "mode": "apply",
+                "target": { "host": "verify.example.com", "port": 443 },
+                "tags": ["x"]
+            }),
+        ];
+
+        for bad in invalid_cases {
+            let res = registry
+                .invoke(
+                    &ctx,
+                    ActionRequest {
+                        action: "route.plan".into(),
+                        params: bad.clone(),
+                        consent: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(res, Err(CordonError::InvalidParams(_))),
+                "expected InvalidParams for payload {bad}"
+            );
+        }
+
+        // Depth cap rejects nesting deeper than MAX_CANONICAL_JSON_DEPTH without stack overflow.
+        let mut deep_schema = json!({ "type": "integer" });
+        let mut deep_value = json!(1);
+        for _ in 0..=MAX_CANONICAL_JSON_DEPTH {
+            deep_schema = json!({ "type": "array", "items": deep_schema });
+            deep_value = json!([deep_value]);
+        }
+        assert!(matches!(
+            crate::registry::validate_params_against_schema(&deep_schema, &deep_value),
+            Err(CordonError::InvalidParams(_))
+        ));
+    }
 }

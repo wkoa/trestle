@@ -243,6 +243,48 @@ impl AuditLog {
         }
     }
 
+    /// Creates an in-memory audit log anchored to a persisted chain head so newly appended
+    /// entries continue seamlessly from `(next_seq, last_hash)`.
+    ///
+    /// Requires `next_seq >= 1` and a 64-character lowercase hexadecimal SHA-256 `last_hash`
+    /// (which must equal [`AUDIT_GENESIS_HASH`] when `next_seq == 1`).
+    pub fn from_anchor(next_seq: u64, last_hash: impl Into<String>) -> Result<Self, CordonError> {
+        let last_hash = last_hash.into();
+        validate_anchor(next_seq, &last_hash)?;
+        Ok(Self {
+            state: Mutex::new(AuditLogState {
+                entries: VecDeque::new(),
+                next_seq,
+                last_hash: last_hash.clone(),
+                anchor_seq: next_seq,
+                anchor_prev_hash: last_hash,
+                max_entries: None,
+            }),
+        })
+    }
+
+    /// Creates a bounded in-memory audit log anchored to `(next_seq, last_hash)` retaining
+    /// at most `max_entries` most-recent entries (clamped to at least `1`).
+    pub fn from_anchor_with_max_entries(
+        next_seq: u64,
+        last_hash: impl Into<String>,
+        max_entries: usize,
+    ) -> Result<Self, CordonError> {
+        let last_hash = last_hash.into();
+        validate_anchor(next_seq, &last_hash)?;
+        let cap = max_entries.max(1);
+        Ok(Self {
+            state: Mutex::new(AuditLogState {
+                entries: VecDeque::with_capacity(cap.min(1024)),
+                next_seq,
+                last_hash: last_hash.clone(),
+                anchor_seq: next_seq,
+                anchor_prev_hash: last_hash,
+                max_entries: Some(cap),
+            }),
+        })
+    }
+
     /// Appends a structured [`AuditEvent`] to the hash chain.
     pub fn record_event(&self, event: AuditEvent) -> Result<AuditEntry, CordonError> {
         <Self as AuditSink>::append(self, event)
@@ -426,6 +468,29 @@ pub fn verify_audit_jsonl(jsonl: &str) -> Result<bool, CordonError> {
         entries.push(entry);
     }
     Ok(verify_audit_entries(&entries))
+}
+
+fn validate_anchor(next_seq: u64, last_hash: &str) -> Result<(), CordonError> {
+    if next_seq == 0 {
+        return Err(CordonError::InvalidParams(
+            "audit anchor next_seq must be >= 1".into(),
+        ));
+    }
+    if last_hash.len() != 64
+        || !last_hash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CordonError::InvalidParams(
+            "audit anchor last_hash must be 64 lowercase hex characters".into(),
+        ));
+    }
+    if next_seq == 1 && last_hash != AUDIT_GENESIS_HASH {
+        return Err(CordonError::InvalidParams(
+            "audit anchor next_seq == 1 requires AUDIT_GENESIS_HASH".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Pure function verifying an external slice of [`AuditEntry`] records starting from genesis (`seq == 1`).

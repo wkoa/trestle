@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use waybook_eval::{
@@ -19,7 +20,10 @@ use waybook_runtime::{
     StepExecutionOutput, StepExecutor, StepInvocation,
 };
 use waybook_spec::{parse_sop, SopSpec, SopStep};
-use waybook_store::{CheckpointStore, FsStore, TraceStore};
+use waybook_store::{
+    recovery::{Effect, ReviewOutcome, StepFilter, StepState, StepStatus},
+    CheckpointStore, FsStore, TraceStore,
+};
 
 const DEFAULT_APPROVER: &str = "operator@example.com";
 
@@ -176,6 +180,82 @@ enum Command {
         /// Optional initial JSON object context for --mock evaluation.
         #[arg(long)]
         context: Option<String>,
+    },
+    /// Inspect and resolve fenced step-recovery records inside --state-dir.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryCommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliStepFilter {
+    All,
+    Active,
+    NeedsReview,
+    Reopened,
+    Completed,
+    Abandoned,
+}
+
+impl From<CliStepFilter> for StepFilter {
+    fn from(value: CliStepFilter) -> Self {
+        match value {
+            CliStepFilter::All => Self::All,
+            CliStepFilter::Active => Self::Active,
+            CliStepFilter::NeedsReview => Self::NeedsReview,
+            CliStepFilter::Reopened => Self::Reopened,
+            CliStepFilter::Completed => Self::Completed,
+            CliStepFilter::Abandoned => Self::Abandoned,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RecoveryCommand {
+    /// List tracked step-recovery records inside --state-dir (read-only).
+    List {
+        /// Directory managed by waybook-store.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Optional lifecycle state filter.
+        #[arg(long, value_enum, default_value_t = CliStepFilter::All)]
+        filter: CliStepFilter,
+    },
+    /// Inspect a single step-recovery record by step UUID (read-only).
+    Inspect {
+        /// Directory managed by waybook-store.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Step UUID to inspect.
+        #[arg(long)]
+        step: String,
+    },
+    /// Resolve a step currently awaiting external review.
+    #[command(group(
+        ArgGroup::new("resolution")
+            .required(true)
+            .args(["complete", "retry", "abandon"])
+    ))]
+    Resolve {
+        /// Directory managed by waybook-store.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Step UUID awaiting review.
+        #[arg(long)]
+        step: String,
+        /// Confirm the step completed externally and record its durable receipt UUID.
+        #[arg(long, value_name = "RECEIPT_UUID", conflicts_with_all = ["retry", "abandon"])]
+        complete: Option<String>,
+        /// Confirm no external side effect occurred and reopen the step for a fresh claim.
+        #[arg(long, conflicts_with_all = ["complete", "abandon"])]
+        retry: bool,
+        /// Permanently abandon the step with a recorded reason.
+        #[arg(long, value_name = "REASON", conflicts_with_all = ["complete", "retry"])]
+        abandon: Option<String>,
+        /// Optional monotonic timestamp (defaults to current Unix epoch seconds).
+        #[arg(long)]
+        now: Option<u64>,
     },
 }
 
@@ -377,6 +457,7 @@ fn main() -> ExitCode {
             context_json: context.as_deref(),
             json_output,
         }),
+        Command::Recovery { action } => recovery_command(action, json_output),
     }
 }
 
@@ -1095,6 +1176,187 @@ fn read_and_parse(path: &Path) -> Result<SopSpec, String> {
     parse_sop(&content).map_err(|err| format!("invalid SOP '{}': {err}", path.display()))
 }
 
+fn recovery_command(action: RecoveryCommand, json_output: bool) -> ExitCode {
+    match action {
+        RecoveryCommand::List { state_dir, filter } => {
+            recovery_list_command(&state_dir, filter.into(), json_output)
+        }
+        RecoveryCommand::Inspect { state_dir, step } => {
+            recovery_inspect_command(&state_dir, &step, json_output)
+        }
+        RecoveryCommand::Resolve {
+            state_dir,
+            step,
+            complete,
+            retry,
+            abandon,
+            now,
+        } => {
+            let outcome = if let Some(receipt_raw) = complete {
+                match Uuid::parse_str(&receipt_raw) {
+                    Ok(receipt) => ReviewOutcome::ConfirmCompleted { receipt },
+                    Err(err) => {
+                        eprintln!("ERROR: invalid receipt UUID '{receipt_raw}': {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if retry {
+                ReviewOutcome::AllowRetry
+            } else if let Some(reason) = abandon {
+                ReviewOutcome::Abandon { reason }
+            } else {
+                eprintln!(
+                    "ERROR: specify --complete <RECEIPT_UUID>, --retry, or --abandon <REASON>"
+                );
+                return ExitCode::FAILURE;
+            };
+            recovery_resolve_command(&state_dir, &step, outcome, now, json_output)
+        }
+    }
+}
+
+fn recovery_list_command(state_dir: &Path, filter: StepFilter, json_output: bool) -> ExitCode {
+    let store = FsStore::open_readonly(state_dir);
+    let steps = match store.list_steps(filter) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("ERROR: failed to list recovery steps: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        if let Err(err) = print_json(&json!({ "steps": steps })) {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if steps.is_empty() {
+        println!("No matching recovery steps.");
+        return ExitCode::SUCCESS;
+    }
+    for status in &steps {
+        println!("{}", format_step_status(status));
+    }
+    ExitCode::SUCCESS
+}
+
+fn recovery_inspect_command(state_dir: &Path, step_raw: &str, json_output: bool) -> ExitCode {
+    let step = match Uuid::parse_str(step_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("ERROR: invalid step UUID '{step_raw}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = FsStore::open_readonly(state_dir);
+    let status = match store.step_status(step) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            eprintln!("ERROR: recovery step '{step}' not found");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("ERROR: failed to inspect recovery step '{step}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        let payload = match serde_json::to_value(&status) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("ERROR: failed to serialize step status: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = print_json(&payload) {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    println!("{}", format_step_status(&status));
+    ExitCode::SUCCESS
+}
+
+fn recovery_resolve_command(
+    state_dir: &Path,
+    step_raw: &str,
+    outcome: ReviewOutcome,
+    now_override: Option<u64>,
+    json_output: bool,
+) -> ExitCode {
+    let step = match Uuid::parse_str(step_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("ERROR: invalid step UUID '{step_raw}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let now = match now_override {
+        Some(ts) => ts,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    let store = match FsStore::open(state_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("ERROR: failed to open state dir: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let status = match store.resolve_review(step, now, outcome) {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("ERROR: failed to resolve recovery step '{step}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        let payload = match serde_json::to_value(&status) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("ERROR: failed to serialize step status: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = print_json(&payload) {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    println!("RESOLVED: {}", format_step_status(&status));
+    ExitCode::SUCCESS
+}
+
+fn format_step_status(status: &StepStatus) -> String {
+    let effect = match status.effect {
+        Effect::ReadOnly => "read_only",
+        Effect::Write => "write",
+    };
+    let state_desc = match &status.state {
+        StepState::Active { expires } => format!("active(expires={expires})"),
+        StepState::NeedsReview => "needs_review".into(),
+        StepState::Reopened => "reopened".into(),
+        StepState::Completed { receipt } => format!("completed(receipt={receipt})"),
+        StepState::Abandoned { reason } => format!("abandoned(reason={reason})"),
+    };
+    format!(
+        "STEP: id={} effect={} state={} updated_at={} transitions={}",
+        status.step, effect, state_desc, status.updated_at, status.transitions
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1553,6 +1815,146 @@ Apply only the configured split prefixes.
                 context_json: None,
                 json_output: true,
             }),
+            ExitCode::FAILURE
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recovery_cli_parses_and_resolves_needs_review_steps() {
+        use waybook_store::recovery::Claim;
+
+        let missing_outcome = Cli::try_parse_from([
+            "waybook",
+            "recovery",
+            "resolve",
+            "--state-dir",
+            "/tmp/s",
+            "--step",
+            "00000000-0000-0000-0000-000000000001",
+        ]);
+        assert!(missing_outcome.is_err());
+
+        let conflicting = Cli::try_parse_from([
+            "waybook",
+            "recovery",
+            "resolve",
+            "--state-dir",
+            "/tmp/s",
+            "--step",
+            "00000000-0000-0000-0000-000000000001",
+            "--retry",
+            "--abandon",
+            "cancelled",
+        ]);
+        assert!(conflicting.is_err());
+
+        assert!(Cli::try_parse_from([
+            "waybook",
+            "recovery",
+            "list",
+            "--state-dir",
+            "/tmp/s",
+            "--filter",
+            "needs-review",
+            "--json",
+        ])
+        .is_ok());
+
+        let tmp = std::env::temp_dir().join(format!("waybook-cli-recovery-{}", Uuid::new_v4()));
+        let state_dir = tmp.join("state");
+
+        // Read-only list on nonexistent dir succeeds without creating state_dir.
+        assert_eq!(
+            recovery_list_command(&state_dir, StepFilter::All, true),
+            ExitCode::SUCCESS
+        );
+        assert!(!state_dir.exists());
+
+        let store = FsStore::open(&state_dir).unwrap();
+        let s_complete = Uuid::new_v4();
+        let s_retry = Uuid::new_v4();
+        let s_abandon = Uuid::new_v4();
+
+        for step in [s_complete, s_retry, s_abandon] {
+            assert!(matches!(
+                store.claim_step(step, Effect::Write, 10, 10).unwrap(),
+                Claim::Acquired(_)
+            ));
+            assert!(matches!(
+                store.claim_step(step, Effect::Write, 25, 10).unwrap(),
+                Claim::NeedsReview
+            ));
+        }
+
+        assert_eq!(
+            recovery_list_command(&state_dir, StepFilter::NeedsReview, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            recovery_inspect_command(&state_dir, &s_complete.to_string(), true),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            recovery_inspect_command(&state_dir, &Uuid::new_v4().to_string(), true),
+            ExitCode::FAILURE
+        );
+
+        let receipt = Uuid::new_v4();
+        assert_eq!(
+            recovery_resolve_command(
+                &state_dir,
+                &s_complete.to_string(),
+                ReviewOutcome::ConfirmCompleted { receipt },
+                Some(30),
+                true,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(store.step_receipt(s_complete).unwrap(), Some(receipt));
+
+        assert_eq!(
+            recovery_resolve_command(
+                &state_dir,
+                &s_retry.to_string(),
+                ReviewOutcome::AllowRetry,
+                Some(31),
+                false,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            store.step_status(s_retry).unwrap().unwrap().state,
+            StepState::Reopened
+        );
+
+        assert_eq!(
+            recovery_resolve_command(
+                &state_dir,
+                &s_abandon.to_string(),
+                ReviewOutcome::Abandon {
+                    reason: "superseded by manual change".into(),
+                },
+                Some(32),
+                true,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(matches!(
+            store.step_status(s_abandon).unwrap().unwrap().state,
+            StepState::Abandoned { .. }
+        ));
+
+        // Double resolve fails cleanly.
+        assert_eq!(
+            recovery_resolve_command(
+                &state_dir,
+                &s_complete.to_string(),
+                ReviewOutcome::AllowRetry,
+                Some(40),
+                true,
+            ),
             ExitCode::FAILURE
         );
 

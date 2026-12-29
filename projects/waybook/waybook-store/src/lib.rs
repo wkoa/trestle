@@ -31,6 +31,8 @@
 
 pub mod recovery;
 
+pub use recovery::StepRecoveryStore;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -129,11 +131,12 @@ pub trait TraceStore: Send + Sync {
     fn load_traces(&self, sop_id: &str) -> Result<Vec<ExecutionTrace>, StoreError>;
 }
 
-/// Thread-safe in-memory checkpoint and trace store for unit tests and embedded apps.
+/// Thread-safe in-memory checkpoint, trace, and step-recovery store for unit tests and embedded apps.
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     checkpoints: Mutex<BTreeMap<Uuid, RunCheckpoint>>,
     traces: Mutex<BTreeMap<String, Vec<ExecutionTrace>>>,
+    pub(crate) recovery: recovery::MemoryRecovery,
 }
 
 impl InMemoryStore {

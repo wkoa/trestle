@@ -6,7 +6,7 @@ Each sub-project under `projects/` is designed with a standalone identity, an in
 
 [Roadmap for reusable execution and review contracts](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
 
-The 1.5.0 source tree extends Waybook Eval. Compare candidate skills on fixed observations against a frozen baseline and distinguish regressions from incomplete evidence. See [the changelog](CHANGELOG.md) for earlier increments. The table records the initial GA baseline.
+The 1.6.0 source tree hardens operator recovery, incremental projections, streaming subprocess diagnostics, recursive schema checks, and async LAN transfer timeouts across Waybook, Workgraph, Agent Runtime, Cordon, and Ferry (MSRV 1.89). See [the changelog](CHANGELOG.md) for all increments since `1.0.0 GA`. The table records the initial GA baseline.
 
 ## Independent Projects
 

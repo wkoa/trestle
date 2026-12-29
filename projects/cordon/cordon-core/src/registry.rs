@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::audit::{AuditEvent, AuditOutcome, AuditSink};
-use crate::canonical::canonical_json_digest;
+use crate::canonical::{canonical_json_digest, MAX_CANONICAL_JSON_DEPTH};
 use crate::consent::{ConsentAuthority, ConsentChallenge, ConsentTicket, ConsentVerifier};
 use crate::error::CordonError;
 use crate::identity::{validate_action_name, validate_identifier, ExecutionContext, RiskTier};
@@ -375,34 +375,164 @@ impl ActionRegistry {
     }
 }
 
-/// Validates JSON parameters against a basic JSON Schema subset:
+/// Validates JSON parameters recursively (depth-capped at [`MAX_CANONICAL_JSON_DEPTH`])
+/// against a JSON Schema subset:
 /// - `type` (`"object"`, `"array"`, `"string"`, `"boolean"`, `"integer"`, `"number"`, `"null"`, or an array of types)
-/// - `required` (array of required property names on objects)
-/// - `additionalProperties: false` (rejects keys absent from `properties`)
-/// - `properties.<key>.type` (validates declared types on supplied object properties)
+/// - `enum` and `const` value constraints
+/// - Numeric bounds: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`
+/// - String length bounds: `minLength`, `maxLength` (in Unicode scalar values)
+/// - Array constraints: `minItems`, `maxItems`, and recursive `items` (single schema or tuple array)
+/// - Object constraints: `required`, `minProperties`, `maxProperties`, recursive `properties`,
+///   and `additionalProperties` (boolean or nested schema)
 pub(crate) fn validate_params_against_schema(
     schema: &Value,
     params: &Value,
 ) -> Result<(), CordonError> {
+    validate_value_against_schema(schema, params, "$", 0)
+}
+
+fn validate_value_against_schema(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), CordonError> {
+    if depth > MAX_CANONICAL_JSON_DEPTH {
+        return Err(CordonError::InvalidParams(format!(
+            "parameter validation depth exceeds maximum of {MAX_CANONICAL_JSON_DEPTH} at '{path}'"
+        )));
+    }
+
+    match schema {
+        Value::Bool(false) => {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' is disallowed by schema"
+            )));
+        }
+        Value::Bool(true) => return Ok(()),
+        Value::Object(_) => {}
+        _ => return Ok(()),
+    }
+
     let Some(schema_obj) = schema.as_object() else {
         return Ok(());
     };
 
     if let Some(expected_type) = schema_obj.get("type") {
-        if !matches_schema_type(expected_type, params) {
+        if !matches_schema_type(expected_type, value) {
             return Err(CordonError::InvalidParams(format!(
-                "parameters do not match required schema type {expected_type}"
+                "parameter '{path}' does not match required schema type {expected_type}"
             )));
         }
     }
 
-    if let Some(params_obj) = params.as_object() {
+    if let Some(allowed) = schema_obj.get("enum").and_then(Value::as_array) {
+        if !allowed
+            .iter()
+            .any(|candidate| json_values_equal(candidate, value))
+        {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' is not one of the allowed enum values"
+            )));
+        }
+    }
+
+    if let Some(expected_const) = schema_obj.get("const") {
+        if !json_values_equal(expected_const, value) {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' does not match required constant value"
+            )));
+        }
+    }
+
+    if let Some(num) = value.as_number() {
+        validate_numeric_bounds(schema_obj, num, path)?;
+    }
+
+    if let Some(text) = value.as_str() {
+        let len = text.chars().count();
+        if let Some(min_len) = schema_obj.get("minLength").and_then(Value::as_u64) {
+            if (len as u64) < min_len {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' length {len} is less than minLength {min_len}"
+                )));
+            }
+        }
+        if let Some(max_len) = schema_obj.get("maxLength").and_then(Value::as_u64) {
+            if (len as u64) > max_len {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' length {len} exceeds maxLength {max_len}"
+                )));
+            }
+        }
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(min_items) = schema_obj.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_items {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' has {} items, fewer than minItems {min_items}",
+                    arr.len()
+                )));
+            }
+        }
+        if let Some(max_items) = schema_obj.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_items {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' has {} items, exceeding maxItems {max_items}",
+                    arr.len()
+                )));
+            }
+        }
+        if let Some(items_schema) = schema_obj.get("items") {
+            match items_schema {
+                Value::Array(tuple_schemas) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(item_schema) = tuple_schemas.get(idx) {
+                            let child_path = format!("{path}[{idx}]");
+                            validate_value_against_schema(
+                                item_schema,
+                                item,
+                                &child_path,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+                single_schema => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let child_path = format!("{path}[{idx}]");
+                        validate_value_against_schema(single_schema, item, &child_path, depth + 1)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(params_obj) = value.as_object() {
+        if let Some(min_props) = schema_obj.get("minProperties").and_then(Value::as_u64) {
+            if (params_obj.len() as u64) < min_props {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' has {} properties, fewer than minProperties {min_props}",
+                    params_obj.len()
+                )));
+            }
+        }
+        if let Some(max_props) = schema_obj.get("maxProperties").and_then(Value::as_u64) {
+            if (params_obj.len() as u64) > max_props {
+                return Err(CordonError::InvalidParams(format!(
+                    "parameter '{path}' has {} properties, exceeding maxProperties {max_props}",
+                    params_obj.len()
+                )));
+            }
+        }
+
         if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
             for item in required {
                 if let Some(req_key) = item.as_str() {
                     if !params_obj.contains_key(req_key) {
                         return Err(CordonError::InvalidParams(format!(
-                            "missing required parameter '{req_key}'"
+                            "missing required parameter '{req_key}' at '{path}'"
                         )));
                     }
                 }
@@ -410,33 +540,26 @@ pub(crate) fn validate_params_against_schema(
         }
 
         let properties = schema_obj.get("properties").and_then(Value::as_object);
+        let additional_schema = schema_obj.get("additionalProperties");
 
-        if schema_obj
-            .get("additionalProperties")
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            for key in params_obj.keys() {
-                let allowed = properties.is_some_and(|props| props.contains_key(key));
-                if !allowed {
-                    return Err(CordonError::InvalidParams(format!(
-                        "unexpected additional parameter '{key}'"
-                    )));
-                }
-            }
-        }
-
-        if let Some(props) = properties {
-            for (key, val) in params_obj {
-                if let Some(prop_type) = props
-                    .get(key)
-                    .and_then(Value::as_object)
-                    .and_then(|prop_schema| prop_schema.get("type"))
-                {
-                    if !matches_schema_type(prop_type, val) {
+        for (key, val) in params_obj {
+            let child_path = if path == "$" {
+                format!("$.{key}")
+            } else {
+                format!("{path}.{key}")
+            };
+            if let Some(prop_schema) = properties.and_then(|props| props.get(key)) {
+                validate_value_against_schema(prop_schema, val, &child_path, depth + 1)?;
+            } else if let Some(extra_schema) = additional_schema {
+                match extra_schema {
+                    Value::Bool(false) => {
                         return Err(CordonError::InvalidParams(format!(
-                            "parameter '{key}' does not match expected type {prop_type}"
+                            "unexpected additional parameter '{key}' at '{path}'"
                         )));
+                    }
+                    Value::Bool(true) => {}
+                    nested => {
+                        validate_value_against_schema(nested, val, &child_path, depth + 1)?;
                     }
                 }
             }
@@ -444,6 +567,88 @@ pub(crate) fn validate_params_against_schema(
     }
 
     Ok(())
+}
+
+fn validate_numeric_bounds(
+    schema_obj: &serde_json::Map<String, Value>,
+    num: &serde_json::Number,
+    path: &str,
+) -> Result<(), CordonError> {
+    if let Some(bound) = schema_obj.get("minimum").and_then(Value::as_number) {
+        if compare_json_numbers(num, bound) == Some(std::cmp::Ordering::Less) {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' value {num} is less than minimum {bound}"
+            )));
+        }
+    }
+    if let Some(bound) = schema_obj.get("maximum").and_then(Value::as_number) {
+        if compare_json_numbers(num, bound) == Some(std::cmp::Ordering::Greater) {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' value {num} exceeds maximum {bound}"
+            )));
+        }
+    }
+    if let Some(bound) = schema_obj
+        .get("exclusiveMinimum")
+        .and_then(Value::as_number)
+    {
+        if matches!(
+            compare_json_numbers(num, bound),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' value {num} must be strictly greater than {bound}"
+            )));
+        }
+    }
+    if let Some(bound) = schema_obj
+        .get("exclusiveMaximum")
+        .and_then(Value::as_number)
+    {
+        if matches!(
+            compare_json_numbers(num, bound),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ) {
+            return Err(CordonError::InvalidParams(format!(
+                "parameter '{path}' value {num} must be strictly less than {bound}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn compare_json_numbers(
+    a: &serde_json::Number,
+    b: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    if let (Some(ai), Some(bi)) = (a.as_i128(), b.as_i128()) {
+        return Some(ai.cmp(&bi));
+    }
+    let af = a.as_f64()?;
+    let bf = b.as_f64()?;
+    af.partial_cmp(&bf)
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(an), Value::Number(bn)) => {
+            compare_json_numbers(an, bn) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::Array(aa), Value::Array(ba)) => {
+            aa.len() == ba.len()
+                && aa
+                    .iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| json_values_equal(x, y))
+        }
+        (Value::Object(ao), Value::Object(bo)) => {
+            ao.len() == bo.len()
+                && ao
+                    .iter()
+                    .all(|(k, v)| bo.get(k).is_some_and(|bv| json_values_equal(v, bv)))
+        }
+        _ => a == b,
+    }
 }
 
 fn matches_schema_type(expected: &Value, actual: &Value) -> bool {

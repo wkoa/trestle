@@ -80,7 +80,8 @@ pub enum SourceState {
 
 /// Result of checking a whole independently required inventory. No identifiers,
 /// missing counts or intermediate decisions are disclosed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[must_use]
 pub enum EvidenceState {
     /// Exact revision coverage with live and visible lineage in this snapshot.
@@ -120,6 +121,7 @@ pub struct RevocationGraph {
     head: JournalHead,
     nodes: Vec<Node>,
     keys: BTreeMap<Key, usize>,
+    latest: BTreeMap<EntityRef, usize>,
 }
 
 impl RevocationGraph {
@@ -144,76 +146,108 @@ impl RevocationGraph {
             return Err(RestoreError::Journal);
         }
         let mut projected = Self {
-            head: head.clone(),
+            head: JournalHead {
+                sequence: 0,
+                ..head.clone()
+            },
             nodes: Vec::new(),
             keys: BTreeMap::new(),
+            latest: BTreeMap::new(),
         };
-        let mut latest = BTreeMap::<EntityRef, usize>::new();
-        for (i, entry) in entries.iter().enumerate() {
-            if entry.generation != head.generation
-                || u64::try_from(i).ok().and_then(|n| n.checked_add(1)) != Some(entry.sequence)
-                || !authentic_entry(entry)
-            {
+        for entry in entries {
+            if !authentic_entry(entry) {
                 return Err(RestoreError::Journal);
             }
-            match &entry.action {
-                Change::Register {
-                    reference,
-                    derives_from,
-                    replaces,
-                } => {
-                    if !projected.in_scope(reference)
-                        || projected.keys.contains_key(&Self::key(reference))
-                    {
-                        return Err(RestoreError::Reference);
-                    }
-                    let previous = match (latest.get(&reference.entity), replaces) {
-                        (None, None) => None,
-                        (Some(&idx), Some(old))
-                            if projected.position(old) == Some(idx)
-                                && old.revision < reference.revision =>
-                        {
-                            Some(idx)
-                        }
-                        _ => return Err(RestoreError::Ancestry),
-                    };
-                    let mut parents = BTreeSet::new();
-                    for parent in derives_from {
-                        // Inserting the new node only after resolving parents
-                        // rules out self, forward reference and cyclic edges.
-                        let parent = projected.position(parent).ok_or(RestoreError::Ancestry)?;
-                        if Some(parent) == previous || !parents.insert(parent) {
-                            return Err(RestoreError::Ancestry);
-                        }
-                    }
-                    if let Some(idx) = previous {
-                        projected.nodes[idx].superseded = true;
-                    }
-                    let idx = projected.nodes.len();
-                    latest.insert(reference.entity.clone(), idx);
-                    projected.keys.insert(Self::key(reference), idx);
-                    projected.nodes.push(Node {
-                        reference: reference.clone(),
-                        parents: parents.into_iter().collect(),
-                        replaces: previous,
-                        superseded: false,
-                        terminal: None,
-                        lineage_live: false,
-                        state: SourceState::DependencyUnavailable,
-                    });
-                }
-                Change::Invalidate { reference, reason } => {
-                    let idx = projected
-                        .position(reference)
-                        .ok_or(RestoreError::Reference)?;
-                    projected.nodes[idx]
-                        .terminal
-                        .get_or_insert((*reason, entry.sequence));
-                }
-            }
+            projected.apply_entry_without_recompute(entry)?;
         }
-        for idx in 0..projected.nodes.len() {
-            let (earlier, remaining) = projected.nodes.split_at_mut(idx);
+        projected.recompute_from(0);
+        Ok(projected)
+    }
+
+    /// Returns the trusted [`JournalHead`] reflected by this projection.
+    pub fn head(&self) -> &JournalHead {
+        &self.head
+    }
+
+    /// Incrementally applies the next contiguous, host-authenticated [`JournalEntry`],
+    /// advancing [`Self::head`] and recomputing affected lineage states in topological order.
+    ///
+    /// On error, internal state is left completely unchanged.
+    pub fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), RestoreError> {
+        if let Some(start_idx) = self.apply_entry_without_recompute(entry)? {
+            self.recompute_from(start_idx);
+        }
+        Ok(())
+    }
+
+    fn apply_entry_without_recompute(
+        &mut self,
+        entry: &JournalEntry,
+    ) -> Result<Option<usize>, RestoreError> {
+        let expected_seq = self.head.sequence.checked_add(1);
+        if entry.generation != self.head.generation || expected_seq != Some(entry.sequence) {
+            return Err(RestoreError::Journal);
+        }
+        let dirty_from = match &entry.action {
+            Change::Register {
+                reference,
+                derives_from,
+                replaces,
+            } => {
+                if !self.in_scope(reference) || self.keys.contains_key(&Self::key(reference)) {
+                    return Err(RestoreError::Reference);
+                }
+                let previous = match (self.latest.get(&reference.entity), replaces) {
+                    (None, None) => None,
+                    (Some(&idx), Some(old))
+                        if self.position(old) == Some(idx) && old.revision < reference.revision =>
+                    {
+                        Some(idx)
+                    }
+                    _ => return Err(RestoreError::Ancestry),
+                };
+                let mut parents = BTreeSet::new();
+                for parent in derives_from {
+                    // Inserting the new node only after resolving parents
+                    // rules out self, forward reference and cyclic edges.
+                    let parent = self.position(parent).ok_or(RestoreError::Ancestry)?;
+                    if Some(parent) == previous || !parents.insert(parent) {
+                        return Err(RestoreError::Ancestry);
+                    }
+                }
+                if let Some(idx) = previous {
+                    self.nodes[idx].superseded = true;
+                }
+                let idx = self.nodes.len();
+                self.latest.insert(reference.entity.clone(), idx);
+                self.keys.insert(Self::key(reference), idx);
+                self.nodes.push(Node {
+                    reference: reference.clone(),
+                    parents: parents.into_iter().collect(),
+                    replaces: previous,
+                    superseded: false,
+                    terminal: None,
+                    lineage_live: false,
+                    state: SourceState::DependencyUnavailable,
+                });
+                Some(previous.unwrap_or(idx))
+            }
+            Change::Invalidate { reference, reason } => {
+                let idx = self.position(reference).ok_or(RestoreError::Reference)?;
+                let changed = self.nodes[idx].terminal.is_none();
+                self.nodes[idx]
+                    .terminal
+                    .get_or_insert((*reason, entry.sequence));
+                changed.then_some(idx)
+            }
+        };
+        self.head.sequence = entry.sequence;
+        Ok(dirty_from)
+    }
+
+    fn recompute_from(&mut self, start_idx: usize) {
+        for idx in start_idx..self.nodes.len() {
+            let (earlier, remaining) = self.nodes.split_at_mut(idx);
             let node = &mut remaining[0];
             let dependencies_live = node
                 .parents
@@ -231,7 +265,6 @@ impl RevocationGraph {
                 SourceState::Current
             };
         }
-        Ok(projected)
     }
 
     fn key(reference: &ScopedReference) -> Key {
@@ -613,6 +646,121 @@ mod evidence_tests {
             EvidenceState::Current
         );
         assert!(restore(vec![add(&first, prior)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_state_serializes_as_snake_case_and_round_trips() -> Result {
+        for (state, expected) in [
+            (EvidenceState::Current, "\"current\""),
+            (EvidenceState::Unavailable, "\"unavailable\""),
+            (EvidenceState::Unknown, "\"unknown\""),
+        ] {
+            let encoded = serde_json::to_string(&state)?;
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_str::<EvidenceState>(&encoded)?, state);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_apply_entry_matches_full_restore_and_rejects_bad_entries_atomically() -> Result {
+        let a1 = source("a")?;
+        let a2 = ScopedReference {
+            revision: 2,
+            ..a1.clone()
+        };
+        let b = source("b")?;
+        let c = source("c")?;
+        let d = source("d")?;
+
+        let changes = vec![
+            add(&a1, &[]),
+            add(&b, std::slice::from_ref(&a1)),
+            Change::Register {
+                reference: a2.clone(),
+                derives_from: vec![],
+                replaces: Some(a1.clone()),
+            },
+            add(&c, std::slice::from_ref(&a2)),
+            add(&d, &[]),
+            Change::Invalidate {
+                reference: a1.clone(),
+                reason: Invalidated::Expired,
+            },
+            Change::Invalidate {
+                reference: a1.clone(),
+                reason: Invalidated::Withdrawn,
+            },
+        ];
+
+        let initial_head = JournalHead {
+            scope: "sample".into(),
+            generation: 2,
+            sequence: 0,
+        };
+        let mut inc = RevocationGraph::restore(&initial_head, Some(&[]), |_| true)?;
+        assert_eq!(inc.head(), &initial_head);
+
+        let all_refs = [&a1, &a2, &b, &c, &d];
+        let mut prefix = Vec::new();
+        for (idx, change) in changes.into_iter().enumerate() {
+            let entry = JournalEntry {
+                generation: 2,
+                sequence: idx as u64 + 1,
+                action: change.clone(),
+            };
+            inc.apply_entry(&entry)?;
+            prefix.push(change);
+            let (full, full_head) = restore(prefix.clone())?;
+            assert_eq!(inc.head(), &full_head);
+
+            for item in all_refs {
+                assert_eq!(
+                    inc.audit(&full_head, item, |_| true),
+                    full.audit(&full_head, item, |_| true)
+                );
+                assert_eq!(
+                    inc.withdrawal_preview(&full_head, item, |_| true),
+                    full.withdrawal_preview(&full_head, item, |_| true)
+                );
+                let single = std::slice::from_ref(item);
+                assert_eq!(
+                    inc.review_evidence(&full_head, 2, single, single, |_| true),
+                    full.review_evidence(&full_head, 2, single, single, |_| true)
+                );
+            }
+        }
+
+        // Rejecting invalid entries must leave head and states completely untouched.
+        let saved_head = inc.head().clone();
+        let wrong_seq = JournalEntry {
+            generation: 2,
+            sequence: saved_head.sequence + 2,
+            action: add(&source("e")?, &[]),
+        };
+        assert_eq!(inc.apply_entry(&wrong_seq), Err(RestoreError::Journal));
+        assert_eq!(inc.head(), &saved_head);
+
+        let wrong_gen = JournalEntry {
+            generation: 3,
+            sequence: saved_head.sequence + 1,
+            action: add(&source("e")?, &[]),
+        };
+        assert_eq!(inc.apply_entry(&wrong_gen), Err(RestoreError::Journal));
+        assert_eq!(inc.head(), &saved_head);
+
+        let bad_ref = JournalEntry {
+            generation: 2,
+            sequence: saved_head.sequence + 1,
+            action: add(&d, &[]),
+        };
+        assert_eq!(inc.apply_entry(&bad_ref), Err(RestoreError::Reference));
+        assert_eq!(inc.head(), &saved_head);
+        assert_eq!(
+            inc.audit(&saved_head, &d, |_| true).map(|a| a.state),
+            Some(SourceState::Current)
+        );
         Ok(())
     }
 }

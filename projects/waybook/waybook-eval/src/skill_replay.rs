@@ -10,10 +10,11 @@ use crate::{
     improvement::{Blocker, Comparison, Partition},
     paired_observations::valid,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A single side of one replay. Candidate submissions cannot supply baseline scores.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     /// Set by the trusted evaluator from the artifact actually run.
     pub measured_skill: Ref,
@@ -24,7 +25,8 @@ pub struct Observation {
 }
 
 /// A missing or invalid observation never contributes an inferred zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Gap {
     InvalidFreeze,
     InvalidRevision,
@@ -48,14 +50,15 @@ impl std::fmt::Display for Gap {
 
 impl std::error::Error for Gap {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Advice {
     HumanReview,
     KeepBaseline,
     ConsiderRollback,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assessment {
     pub baseline: Ref,
     pub candidate: Ref,
@@ -110,8 +113,9 @@ fn separate_partitions(contract: &FrozenContract) -> bool {
 }
 
 /// Owns the inventory, case assignments, rubric and baseline measurements.
-/// Never reconstruct this from candidate-controlled data.
-#[derive(Debug)]
+/// Never reconstruct this from candidate-controlled data; serialization is
+/// intended solely for trusted host persistence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenSkill {
     baseline: Ref,
     contract: FrozenContract,
@@ -191,6 +195,31 @@ impl FrozenSkill {
             contract,
             rows,
         })
+    }
+
+    /// Returns the frozen baseline skill revision reference.
+    pub fn baseline(&self) -> &Ref {
+        &self.baseline
+    }
+
+    /// Returns the frozen governance contract bound to this baseline.
+    pub fn contract(&self) -> &FrozenContract {
+        &self.contract
+    }
+
+    /// Returns the frozen baseline observations keyed by `case_id`.
+    pub fn observations(&self) -> &BTreeMap<String, Observation> {
+        &self.rows
+    }
+
+    /// Revalidates all freeze invariants (for example after loading from trusted persistence).
+    pub fn validate(&self) -> Result<(), Gap> {
+        let rows: Vec<Observation> = self.rows.values().cloned().collect();
+        if self.rows.iter().any(|(key, obs)| key != &obs.case_id) {
+            return Err(Gap::InvalidFreeze);
+        }
+        let _ = Self::freeze(self.baseline.clone(), self.contract.clone(), rows)?;
+        Ok(())
     }
 
     /// Compare a later revision of the same skill. Revalidate the frozen
@@ -425,6 +454,51 @@ mod tests {
             FrozenSkill::freeze(baseline, f.contract.clone(), f.rows(1, true)),
             Err(Gap::InvalidFreeze)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn serde_round_trip_and_getters_preserve_assessment_semantics() -> Test {
+        let mut f = fixture()?;
+        let baseline = f.revision(1);
+        let candidate = f.revision(2);
+        f.available.extend([baseline.clone(), candidate.clone()]);
+
+        let before_rows = f.rows(1, true);
+        let obs_json = serde_json::to_string(&before_rows[0])?;
+        let obs_back: Observation = serde_json::from_str(&obs_json)?;
+        assert_eq!(obs_back, before_rows[0]);
+
+        let gap_json = serde_json::to_string(&Gap::ContractDrift)?;
+        assert_eq!(gap_json, "\"contract_drift\"");
+        assert_eq!(serde_json::from_str::<Gap>(&gap_json)?, Gap::ContractDrift);
+
+        let advice_json = serde_json::to_string(&Advice::ConsiderRollback)?;
+        assert_eq!(advice_json, "\"consider_rollback\"");
+        assert_eq!(
+            serde_json::from_str::<Advice>(&advice_json)?,
+            Advice::ConsiderRollback
+        );
+
+        let frozen = FrozenSkill::freeze(baseline.clone(), f.contract.clone(), before_rows)?;
+        assert_eq!(frozen.baseline(), &baseline);
+        assert_eq!(frozen.contract(), &f.contract);
+        assert_eq!(frozen.observations().len(), f.contract.samples.len());
+        frozen.validate()?;
+
+        let frozen_json = serde_json::to_string(&frozen)?;
+        let restored: FrozenSkill = serde_json::from_str(&frozen_json)?;
+        assert_eq!(restored, frozen);
+        restored.validate()?;
+
+        let after_rows = f.rows(2, false);
+        let assessment =
+            restored.assess(&candidate, &f.contract, &f.edit, &f.available, &after_rows)?;
+        assert_eq!(assessment.advice, Advice::HumanReview);
+
+        let assessment_json = serde_json::to_string(&assessment)?;
+        let assessment_back: Assessment = serde_json::from_str(&assessment_json)?;
+        assert_eq!(assessment_back, assessment);
         Ok(())
     }
 }

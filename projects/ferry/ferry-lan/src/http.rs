@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use ferry_proto::{
@@ -25,6 +26,9 @@ use crate::LanError;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Default timeout applied to individual connection, header/body read, and write operations.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Decision returned by a host [`ConsentHandler`] upon receiving `prepare-upload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +71,7 @@ pub struct FerryServer {
     sessions: Arc<Mutex<ReceiveSessionManager>>,
     consent: Arc<dyn ConsentHandler>,
     received_files: Arc<Mutex<Vec<ReceivedFile>>>,
+    io_timeout: Duration,
 }
 
 impl fmt::Debug for FerryServer {
@@ -74,6 +79,7 @@ impl fmt::Debug for FerryServer {
         f.debug_struct("FerryServer")
             .field("local_alias", &self.local_info.alias)
             .field("receive_dir", &self.receive_dir)
+            .field("io_timeout", &self.io_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -95,7 +101,19 @@ impl FerryServer {
             sessions: Arc::new(Mutex::new(sessions)),
             consent,
             received_files: Arc::new(Mutex::new(Vec::new())),
+            io_timeout: DEFAULT_IO_TIMEOUT,
         })
+    }
+
+    /// Overrides the per-operation read/write timeout used when serving connections.
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Returns the configured per-operation read/write timeout.
+    pub fn io_timeout(&self) -> Duration {
+        self.io_timeout
     }
 
     /// Returns a snapshot of all files successfully verified and committed so far.
@@ -109,7 +127,8 @@ impl FerryServer {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut reader = BufReader::new(stream);
-        let Some(head) = read_http_head(&mut reader).await? else {
+        let Some(head) = with_io_timeout(self.io_timeout, read_http_head(&mut reader)).await?
+        else {
             return Ok(());
         };
         let (path, query) = split_path_query(&head.target);
@@ -120,16 +139,22 @@ impl FerryServer {
                 json_response(200, "OK", &info)?
             }
             ("POST", "/api/localsend/v2/register") => {
-                let body = read_bounded_body(&mut reader, head.content_length, MAX_JSON_BODY_BYTES)
-                    .await?;
+                let body = with_io_timeout(
+                    self.io_timeout,
+                    read_bounded_body(&mut reader, head.content_length, MAX_JSON_BODY_BYTES),
+                )
+                .await?;
                 let ann: DeviceAnnouncement = serde_json::from_slice(&body)?;
                 ann.validate()?;
                 let info = DeviceInfo::from(&self.local_info);
                 json_response(200, "OK", &info)?
             }
             ("POST", "/api/localsend/v2/prepare-upload") => {
-                let body = read_bounded_body(&mut reader, head.content_length, MAX_JSON_BODY_BYTES)
-                    .await?;
+                let body = with_io_timeout(
+                    self.io_timeout,
+                    read_bounded_body(&mut reader, head.content_length, MAX_JSON_BODY_BYTES),
+                )
+                .await?;
                 let req: PrepareUploadRequest = serde_json::from_slice(&body)?;
                 let pin = query.get("pin").map(String::as_str);
                 self.handle_prepare_upload(req, pin).await?
@@ -149,8 +174,12 @@ impl FerryServer {
         };
 
         let mut inner = reader.into_inner();
-        inner.write_all(&response).await?;
-        inner.flush().await?;
+        with_io_timeout(self.io_timeout, async {
+            inner.write_all(&response).await?;
+            inner.flush().await?;
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
@@ -252,11 +281,16 @@ impl FerryServer {
 
         let tmp_name = format!(".{}.ferry.tmp", Uuid::new_v4());
         let tmp_path = self.receive_dir.join(tmp_name);
-        let stream_result = stream_to_temp_file(reader, &tmp_path, content_length).await;
+        let stream_result =
+            stream_to_temp_file(reader, &tmp_path, content_length, self.io_timeout).await;
         let (written, sha256_hex) = match stream_result {
             Ok(pair) => pair,
+            Err(LanError::Io(err)) if err.kind() == io::ErrorKind::TimedOut => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(LanError::Io(err));
+            }
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Ok(text_response(400, "Bad Request", &err.to_string()));
             }
         };
@@ -264,16 +298,31 @@ impl FerryServer {
         {
             let mut mgr = self.sessions.lock().await;
             if let Err(err) = mgr.mark_file_completed(session_id, file_id, written, &sha256_hex) {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Ok(text_response(400, "Bad Request", &err.to_string()));
             }
         }
 
-        let final_path = choose_non_clobbering_path(&self.receive_dir, &plan.safe_file_name)?;
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(LanError::Io(err));
-        }
+        let receive_dir = self.receive_dir.clone();
+        let safe_name = plan.safe_file_name.clone();
+        let commit_tmp = tmp_path.clone();
+        let final_path = match tokio::task::spawn_blocking(move || {
+            commit_non_clobbering_file(&receive_dir, &safe_name, &commit_tmp)
+        })
+        .await
+        {
+            Ok(Ok(path)) => path,
+            Ok(Err(err)) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(LanError::Io(io::Error::other(format!(
+                    "file commit worker failed: {join_err}"
+                ))));
+            }
+        };
 
         self.received_files.lock().await.push(ReceivedFile {
             session_id: session_id.clone(),
@@ -291,24 +340,51 @@ impl FerryServer {
 #[derive(Debug, Clone)]
 pub struct FerryClient {
     target: SocketAddr,
+    io_timeout: Duration,
 }
 
 impl FerryClient {
-    /// Creates a client targeting `target`.
+    /// Creates a client targeting `target` with [`DEFAULT_IO_TIMEOUT`].
     pub fn new(target: SocketAddr) -> Self {
-        Self { target }
+        Self {
+            target,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+
+    /// Overrides the per-operation connect/read/write timeout for this client.
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Returns the configured per-operation timeout.
+    pub fn io_timeout(&self) -> Duration {
+        self.io_timeout
+    }
+
+    async fn connect(&self) -> Result<TcpStream, LanError> {
+        with_io_timeout(self.io_timeout, async {
+            Ok(TcpStream::connect(self.target).await?)
+        })
+        .await
     }
 
     /// Calls `GET /api/localsend/v2/info`.
     pub async fn fetch_info(&self) -> Result<DeviceInfo, LanError> {
-        let mut stream = TcpStream::connect(self.target).await?;
+        let mut stream = self.connect().await?;
         let req = format!(
             "GET /api/localsend/v2/info HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.target
         );
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-        let (status, body) = read_http_response(&mut stream).await?;
+        with_io_timeout(self.io_timeout, async {
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
+            Ok(())
+        })
+        .await?;
+        let (status, body) =
+            with_io_timeout(self.io_timeout, read_http_response(&mut stream)).await?;
         if status != 200 {
             return Err(LanError::RemoteStatus {
                 status,
@@ -326,20 +402,25 @@ impl FerryClient {
     ) -> Result<PrepareUploadResponse, LanError> {
         let payload = serde_json::to_vec(request)?;
         let path = match pin {
-            Some(p) => format!("/api/localsend/v2/prepare-upload?pin={p}"),
+            Some(p) => format!("/api/localsend/v2/prepare-upload?pin={}", percent_encode(p)),
             None => "/api/localsend/v2/prepare-upload".to_string(),
         };
-        let mut stream = TcpStream::connect(self.target).await?;
+        let mut stream = self.connect().await?;
         let header = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.target,
             payload.len()
         );
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&payload).await?;
-        stream.flush().await?;
+        with_io_timeout(self.io_timeout, async {
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&payload).await?;
+            stream.flush().await?;
+            Ok(())
+        })
+        .await?;
 
-        let (status, body) = read_http_response(&mut stream).await?;
+        let (status, body) =
+            with_io_timeout(self.io_timeout, read_http_response(&mut stream)).await?;
         if status != 200 {
             return Err(LanError::RemoteStatus {
                 status,
@@ -358,21 +439,37 @@ impl FerryClient {
         bytes: &[u8],
     ) -> Result<(), LanError> {
         let path = format!(
-            "/api/localsend/v2/upload?sessionId={session_id}&fileId={file_id}&token={token}"
+            "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
+            percent_encode(session_id),
+            percent_encode(file_id),
+            percent_encode(token),
         );
-        let mut stream = TcpStream::connect(self.target).await?;
+        let mut stream = self.connect().await?;
         let header = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.target,
             bytes.len()
         );
-        stream.write_all(header.as_bytes()).await?;
+        with_io_timeout(self.io_timeout, async {
+            stream.write_all(header.as_bytes()).await?;
+            Ok(())
+        })
+        .await?;
         for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
-            stream.write_all(chunk).await?;
+            with_io_timeout(self.io_timeout, async {
+                stream.write_all(chunk).await?;
+                Ok(())
+            })
+            .await?;
         }
-        stream.flush().await?;
+        with_io_timeout(self.io_timeout, async {
+            stream.flush().await?;
+            Ok(())
+        })
+        .await?;
 
-        let (status, body) = read_http_response(&mut stream).await?;
+        let (status, body) =
+            with_io_timeout(self.io_timeout, read_http_response(&mut stream)).await?;
         if status != 200 {
             return Err(LanError::RemoteStatus {
                 status,
@@ -384,15 +481,23 @@ impl FerryClient {
 
     /// Calls `POST /api/localsend/v2/cancel?sessionId=...`.
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), LanError> {
-        let path = format!("/api/localsend/v2/cancel?sessionId={session_id}");
-        let mut stream = TcpStream::connect(self.target).await?;
+        let path = format!(
+            "/api/localsend/v2/cancel?sessionId={}",
+            percent_encode(session_id)
+        );
+        let mut stream = self.connect().await?;
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             self.target
         );
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-        let (status, body) = read_http_response(&mut stream).await?;
+        with_io_timeout(self.io_timeout, async {
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
+            Ok(())
+        })
+        .await?;
+        let (status, body) =
+            with_io_timeout(self.io_timeout, read_http_response(&mut stream)).await?;
         if status != 200 {
             return Err(LanError::RemoteStatus {
                 status,
@@ -401,6 +506,18 @@ impl FerryClient {
         }
         Ok(())
     }
+}
+
+async fn with_io_timeout<F, T>(duration: Duration, fut: F) -> Result<T, LanError>
+where
+    F: std::future::Future<Output = Result<T, LanError>>,
+{
+    tokio::time::timeout(duration, fut).await.map_err(|_| {
+        LanError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "connection I/O timed out",
+        ))
+    })?
 }
 
 struct HttpHead {
@@ -481,9 +598,13 @@ async fn stream_to_temp_file<S: AsyncRead + Unpin>(
     reader: &mut BufReader<S>,
     tmp_path: &Path,
     expected_len: u64,
+    io_timeout: Duration,
 ) -> Result<(u64, String), LanError> {
-    let mut opts = OpenOptions::new();
-    let mut file = opts.write(true).create_new(true).open(tmp_path)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .await?;
     let mut hasher = Sha256::new();
     let mut remaining = expected_len;
     let mut buf = [0_u8; STREAM_CHUNK_BYTES];
@@ -492,19 +613,22 @@ async fn stream_to_temp_file<S: AsyncRead + Unpin>(
     while remaining > 0 {
         let to_read =
             usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
-        let n = reader.read(&mut buf[..to_read]).await?;
+        let n = with_io_timeout(io_timeout, async {
+            Ok(reader.read(&mut buf[..to_read]).await?)
+        })
+        .await?;
         if n == 0 {
             return Err(LanError::Http(
                 "unexpected EOF while streaming upload".into(),
             ));
         }
-        file.write_all(&buf[..n])?;
+        file.write_all(&buf[..n]).await?;
         hasher.update(&buf[..n]);
         let n_u64 = u64::try_from(n).unwrap_or(0);
         total_written = total_written.saturating_add(n_u64);
         remaining = remaining.saturating_sub(n_u64);
     }
-    file.sync_all()?;
+    file.sync_all().await?;
     Ok((total_written, hex::encode(hasher.finalize())))
 }
 
@@ -566,7 +690,22 @@ async fn read_http_response<S: AsyncRead + Unpin>(
     Ok((status, body))
 }
 
-fn split_path_query(target: &str) -> (&str, BTreeMap<String, String>) {
+pub(crate) fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+pub(crate) fn split_path_query(target: &str) -> (&str, BTreeMap<String, String>) {
     let Some((path, raw_query)) = target.split_once('?') else {
         return (target, BTreeMap::new());
     };
@@ -602,23 +741,38 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn choose_non_clobbering_path(dir: &Path, safe_name: &str) -> Result<PathBuf, LanError> {
-    let direct = dir.join(safe_name);
-    if !direct.exists() {
-        return Ok(direct);
-    }
+fn commit_non_clobbering_file(
+    dir: &Path,
+    safe_name: &str,
+    tmp_path: &Path,
+) -> Result<PathBuf, LanError> {
     let (stem, ext) = match safe_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, Some(e)),
         _ => (safe_name, None),
     };
-    for suffix in 1_u32..=10_000 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem}-{suffix}.{e}"),
-            None => format!("{stem}-{suffix}"),
+    for suffix in 0_u32..=10_000 {
+        let candidate_name = if suffix == 0 {
+            safe_name.to_string()
+        } else {
+            match ext {
+                Some(e) => format!("{stem}-{suffix}.{e}"),
+                None => format!("{stem}-{suffix}"),
+            }
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return Ok(candidate);
+        match fs::hard_link(tmp_path, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_path);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                if !candidate.exists() {
+                    fs::rename(tmp_path, &candidate)?;
+                    return Ok(candidate);
+                }
+            }
+            Err(err) => return Err(LanError::Io(err)),
         }
     }
     Err(LanError::Http(

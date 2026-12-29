@@ -4,6 +4,30 @@ All notable changes to the Trestle monorepo are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all crates adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-29
+
+### Toolchain & Dependency Upgrades
+- Raised workspace MSRV (`rust-version`) from `1.82` to `1.89` and merged cryptographic dependency upgrades (`aes-gcm` `0.11`, `hkdf` `0.13`, `sha2` `0.11`, `x25519-dalek` `3.0` with `zeroize`) while preserving `v1` archive and erasure contracts in `tallier-bom` and `weir-hpke`.
+
+### Waybook (`waybook-store`, `waybook-cli`, `waybook-eval`)
+- Added the `StepRecoveryStore` trait implemented on both `FsStore` and `InMemoryStore`, eliminating the `Claim::NeedsReview` dead-end with `step_status`, `list_steps`, `resolve_review` (`ConfirmCompleted`, `AllowRetry`, `Abandon`), `extend_lease`, and `prune_completed` while retaining full backwards compatibility for existing `FsStore` methods and `recovery-v1` on-disk journals.
+- Added operator CLI subcommands `waybook recovery list|inspect|resolve` (with `--json` and read-only list/inspect guarantees) in `waybook-cli`.
+- Derived `Serialize` and `Deserialize` on `waybook_eval::skill_replay::{Observation, Gap, Advice, Assessment, FrozenSkill}` and added public getters (`baseline`, `contract`, `observations`) plus `FrozenSkill::validate` for trusted host persistence.
+
+### Workgraph (`workgraph-schema`)
+- Derived `Serialize` and `Deserialize` (`rename_all = "snake_case"`) on `revocation_graph::EvidenceState`.
+- Added `RevocationGraph::head(&self) -> &JournalHead` and atomic incremental `RevocationGraph::apply_entry(&mut self, entry: &JournalEntry)` maintaining full topological-state parity with `RevocationGraph::restore`.
+
+### Agent Runtime (`agent-runtime-core`, `trestle-agent-cli`)
+- Added hierarchical `Cancellation::child()` tokens so cancelling a single delegated child `Ticket` cancels only its own subtree without poisoning parent or sibling tickets.
+- Updated `Delegations::finish` to drain already-running tickets cleanly while paused (while `pause()` continues blocking new `delegate()` dispatches), and added a `Drop` guard on `Ticket` so dropped tickets release pending active/child counts cleanly without refunding call budget.
+- Upgraded `trestle-agent-cli::JsonlExecutor` with streaming line-by-line `BufReader` reading (`execute_streaming`), bounded concurrent `stderr` capture (`DEFAULT_MAX_STDERR = 64 KiB`), and `execute_with_diagnostics` / `CliExecutionError` preserving exit codes and 1-based line context while keeping the existing `Executor` trait implementation backwards-compatible.
+
+### Cordon & Ferry Hardening (`cordon-core`, `ferry-lan`)
+- Added `AuditLog::from_anchor(next_seq, last_hash)` and `AuditLog::from_anchor_with_max_entries` in `cordon-core` for resuming tamper-evident hash chains across process restarts.
+- Upgraded `cordon-core` JSON Schema validation (`validate_params_against_schema`) to recurse depth-capped (`MAX_CANONICAL_JSON_DEPTH`) across nested object `properties`, `additionalProperties` schemas, array `items`, `enum`/`const`, numeric bounds (`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`), string length bounds, and item/property count bounds.
+- Hardened `ferry-lan` HTTP/1.1 client and server with configurable per-operation connect/read/write timeouts (`DEFAULT_IO_TIMEOUT`, `.with_io_timeout`), RFC 3986 percent-encoding on all client query parameters, and non-blocking `tokio::fs` / `spawn_blocking` file I/O while keeping existing public signatures backwards-compatible.
+
 ## [1.5.0] - 2026-12-28
 
 - Waybook Eval. Compare candidate skills on fixed observations against a frozen baseline and distinguish regressions from incomplete evidence.

@@ -11,7 +11,7 @@ pub use registry::{AttemptRegistry, Registration, RegistrationError};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{fmt, num::NonZeroU32};
+use std::{fmt, future::Future, num::NonZeroU32, pin::Pin, sync::Arc};
 use thiserror::Error;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -50,21 +50,94 @@ impl fmt::Debug for Request {
     }
 }
 
+#[derive(Debug)]
+struct CancellationNode {
+    parent: Option<Arc<CancellationNode>>,
+    tx: watch::Sender<bool>,
+}
+
 /// Both the initiating task and the worker may hold a handle.
 /// Cancellation is sticky, including before a worker subscribes.
-#[derive(Clone, Debug, Default)]
-pub struct Cancellation(watch::Sender<bool>);
+/// Child tokens created via [`Cancellation::child`] observe ancestor cancellation
+/// without cancelling their parent or sibling tokens.
+#[derive(Clone, Debug)]
+pub struct Cancellation {
+    inner: Arc<CancellationNode>,
+}
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(CancellationNode { parent: None, tx }),
+        }
+    }
+}
+
+fn wait_any_true<'a>(
+    receivers: &'a mut [watch::Receiver<bool>],
+) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        match receivers {
+            [] => {}
+            [single] => {
+                let _ = single.wait_for(|flag| *flag).await;
+            }
+            [first, rest @ ..] => {
+                tokio::select! {
+                    _ = first.wait_for(|flag| *flag) => {}
+                    () = wait_any_true(rest) => {}
+                }
+            }
+        }
+    })
+}
 
 impl Cancellation {
+    /// Derives an independent child cancellation token linked to this token.
+    ///
+    /// Cancelling the parent immediately cancels the child; cancelling the child
+    /// never affects the parent or sibling child tokens.
+    pub fn child(&self) -> Self {
+        let (tx, _) = watch::channel(self.is_cancelled());
+        Self {
+            inner: Arc::new(CancellationNode {
+                parent: Some(Arc::clone(&self.inner)),
+                tx,
+            }),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.send_replace(true);
+        self.inner.tx.send_replace(true);
     }
+
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
+        let mut current = Some(&self.inner);
+        while let Some(node) = current {
+            if *node.tx.borrow() {
+                return true;
+            }
+            current = node.parent.as_ref();
+        }
+        false
     }
+
     pub async fn cancelled(&self) {
-        let mut rx = self.0.subscribe();
-        let _ = rx.wait_for(|flag| *flag).await;
+        if self.is_cancelled() {
+            return;
+        }
+        let mut receivers = Vec::new();
+        let mut current = Some(&self.inner);
+        while let Some(node) = current {
+            let rx = node.tx.subscribe();
+            if *rx.borrow() {
+                return;
+            }
+            receivers.push(rx);
+            current = node.parent.as_ref();
+        }
+        wait_any_true(&mut receivers).await;
     }
 }
 
@@ -291,5 +364,33 @@ mod tests {
         assert_eq!(next.apply(&start), Disposition::Quarantine);
         assert_eq!(next.seq(), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn child_cancellation_is_isolated_from_parent_and_siblings() {
+        let root = Cancellation::default();
+        let child_a = root.child();
+        let child_b = root.child();
+        let grandchild_b = child_b.child();
+
+        let waiter_b = grandchild_b.clone();
+        let handle = tokio::spawn(async move { waiter_b.cancelled().await });
+
+        // Cancelling child_a does not affect root, child_b, or grandchild_b.
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!root.is_cancelled());
+        assert!(!child_b.is_cancelled());
+        assert!(!grandchild_b.is_cancelled());
+
+        // Cancelling root propagates synchronously and wakes async waiters on descendants.
+        root.cancel();
+        assert!(root.is_cancelled());
+        assert!(child_b.is_cancelled());
+        assert!(grandchild_b.is_cancelled());
+        assert!(handle.await.is_ok());
+
+        // A child created from an already-cancelled parent starts cancelled.
+        assert!(root.child().is_cancelled());
     }
 }
