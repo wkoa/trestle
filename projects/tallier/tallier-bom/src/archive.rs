@@ -41,11 +41,27 @@ fn invalid(reason: &str) -> BomError {
     BomError::InvalidSpec(format!("production archive: {reason}"))
 }
 
+// Keep v1 checksums streaming, including on large archives. Digest 0.11
+// no longer implements std::io::Write for its hashers.
+struct ChecksumWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for ChecksumWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Records {
     fn checksum(&self) -> Result<String, BomError> {
         let mut hash = Sha256::new();
         hash.update(b"tallier-production-v1");
-        serde_json::to_writer(&mut hash, self).map_err(|_| invalid("unable to encode records"))?;
+        serde_json::to_writer(ChecksumWriter(&mut hash), self)
+            .map_err(|_| invalid("unable to encode records"))?;
         Ok(hex::encode(hash.finalize()))
     }
 }
@@ -223,6 +239,21 @@ fn validate_catalog(catalog: &SkuCatalog) -> Result<(), BomError> {
 mod tests {
     use super::*;
     use crate::BomLine;
+
+    #[test]
+    fn streaming_checksum_matches_v1_payload() -> Result<(), BomError> {
+        let archive = ProductionArchive::capture(
+            &Ledger::new(),
+            &SkuCatalog::new(),
+            &SerialRegistry::new(),
+            [],
+        )?;
+        let mut bytes = b"tallier-production-v1".to_vec();
+        serde_json::to_writer(&mut bytes, &archive.records)
+            .map_err(|_| invalid("unable to encode fixture"))?;
+        assert_eq!(archive.sha256, hex::encode(Sha256::digest(bytes)));
+        Ok(())
+    }
 
     #[test]
     fn rejects_corruption_unresolved_leaves_cycles_and_future_formats() -> Result<(), BomError> {

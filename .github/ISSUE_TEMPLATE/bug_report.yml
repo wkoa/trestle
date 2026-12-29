@@ -37,6 +37,6 @@ body:
     id: environment
     attributes:
       label: Environment
-      placeholder: "e.g., rustc 1.82+, macOS / Linux / Windows, commit SHA or crate version"
+      placeholder: "e.g., rustc 1.89+, macOS / Linux / Windows, commit SHA or crate version"
     validations:
       required: true

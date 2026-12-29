@@ -147,7 +147,9 @@ pub enum HpkeError {
 /// Long-term X25519 device keypair whose secret scalar is zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DeviceKeypair {
-    secret: StaticSecret,
+    // dalek 3 clears StaticSecret on drop but no longer supports explicit wiping.
+    // Keep the long-lived bytes in a type that supports both operations.
+    secret: Zeroizing<[u8; KEY_LEN]>,
     #[zeroize(skip)]
     public: PublicKey,
 }
@@ -177,9 +179,9 @@ impl DeviceKeypair {
 
     /// Constructs a device keypair from a 32-byte X25519 secret scalar.
     pub fn from_secret_bytes(mut bytes: [u8; KEY_LEN]) -> Self {
-        let secret = StaticSecret::from(bytes);
+        let secret = Zeroizing::new(bytes);
         bytes.zeroize();
-        let public = PublicKey::from(&secret);
+        let public = PublicKey::from(&StaticSecret::from(*secret));
         Self { secret, public }
     }
 
@@ -405,7 +407,7 @@ pub fn open_challenge_zeroizing(
     let aad = context.to_aad_bytes()?;
     let ephemeral_public = PublicKey::from(sealed.ephemeral_public);
 
-    let shared = recipient.secret.diffie_hellman(&ephemeral_public);
+    let shared = StaticSecret::from(*recipient.secret).diffie_hellman(&ephemeral_public);
     if !shared.was_contributory() {
         return Err(HpkeError::LowOrderSharedSecret);
     }
@@ -673,6 +675,15 @@ mod tests {
         let digest = digest_request(b"POST /v1/device/attest example.com");
         let ctx = ChallengeContext::new("auth.example.com", "chg-0194-test", digest);
         ctx.unwrap()
+    }
+
+    #[test]
+    fn keypair_supports_explicit_zeroization() {
+        fn wipes_on_drop<T: ZeroizeOnDrop>() {}
+        wipes_on_drop::<StaticSecret>();
+        let mut keypair = DeviceKeypair::from_secret_bytes([42; KEY_LEN]);
+        keypair.zeroize();
+        assert!(keypair.secret.iter().all(|&byte| byte == 0));
     }
 
     #[test]
