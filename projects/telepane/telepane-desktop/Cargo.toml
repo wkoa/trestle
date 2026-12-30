@@ -20,7 +20,7 @@ snow = "0.10"
 telepane-input.workspace = true
 telepane-session.workspace = true
 serde_json.workspace = true
-jpeg-encoder = "=0.6.1"
+jpeg-encoder = "=0.7.1"
 enigo = { version = "0.6", default-features = false }
 [lints]
 workspace = true
